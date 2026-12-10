@@ -1,0 +1,116 @@
+{
+  "gpu": "ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Pro, Unspecified Version)",
+  "preset": "high",
+  "day-chase": {
+    "a": true,
+    "b": true,
+    "fps": 60,
+    "frameMs": 2.6,
+    "calls": 644,
+    "tris": 2573294
+  },
+  "day-car-front": {
+    "a": true,
+    "b": true,
+    "fps": 60,
+    "frameMs": 2.1,
+    "calls": 374,
+    "tris": 2175178
+  },
+  "day-car-rear": {
+    "a": true,
+    "b": true,
+    "fps": 60,
+    "frameMs": 3,
+    "calls": 516,
+    "tris": 2407942
+  },
+  "day-car-side": {
+    "a": true,
+    "b": true,
+    "fps": 60,
+    "frameMs": 2.2,
+    "calls": 389,
+    "tris": 2224338
+  },
+  "day-street": {
+    "a": true,
+    "b": true,
+    "fps": 60,
+    "frameMs": 3,
+    "calls": 586,
+    "tris": 2514678
+  },
+  "sunset-harbor": {
+    "a": true,
+    "b": true,
+    "fps": 60,
+    "frameMs": 2.3,
+    "calls": 508,
+    "tris": 2444882
+  },
+  "night-chase": {
+    "a": true,
+    "b": true,
+    "fps": 60,
+    "frameMs": 2.6,
+    "calls": 646,
+    "tris": 2577390
+  },
+  "night-car": {
+    "a": true,
+    "b": true,
+    "fps": 60,
+    "frameMs": 2.8,
+    "calls": 380,
+    "tris": 2187470
+  },
+  "rain-chase": {
+    "a": true,
+    "b": true,
+    "fps": 60,
+    "frameMs": 3.1,
+    "calls": 646,
+    "tris": 2577390
+  },
+  "highway": {
+    "a": true,
+    "b": true,
+    "fps": 60,
+    "frameMs": 3.1,
+    "calls": 758,
+    "tris": 2689630
+  },
+  "residential": {
+    "a": "Unknown time of day.",
+    "b": true,
+    "fps": 60,
+    "frameMs": 2.5,
+    "calls": 546,
+    "tris": 2456026
+  },
+  "muscle-car": {
+    "a": true,
+    "b": true,
+    "fps": 60,
+    "frameMs": 2.7,
+    "calls": 426,
+    "tris": 2299526
+  },
+  "sports-car": {
+    "a": true,
+    "b": true,
+    "fps": 60,
+    "frameMs": 2.7,
+    "calls": 450,
+    "tris": 2309646
+  },
+  "suv": {
+    "a": "Coastline Run does not support that mode.",
+    "b": true,
+    "fps": 60,
+    "frameMs": 2.7,
+    "calls": 476,
+    "tris": 2352598
+  }
+}
