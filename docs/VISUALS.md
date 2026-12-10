@@ -8,7 +8,8 @@ consistent art direction.
 
 - [screenshots/compare-phase2.html](screenshots/compare-phase2.html): photorealism pass, 18 matched
   before/after views (`phase1/` → `phase2/`), four new views, and phone screenshots.
-- [screenshots/compare.html](screenshots/compare.html): first upgrade, 16 matched views.
+- The first upgrade's before/after screenshots were removed from the repository to keep it small.
+  Its write-up below stands on its own.
 
 All shots are captured by `scripts/shots.ts` on the High preset at 1600 × 900. GTA V was used as a
 quality reference only; no assets, maps, textures or designs from it or any other game are used.
