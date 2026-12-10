@@ -17,14 +17,17 @@ import { plateTexture, decalTexture } from '../rendering/textures';
 import { buildShell, mirrorX, patch, ribbon, type Caster, type Shell } from './carBody';
 import { vehicleAsset } from './vehicleAssets';
 import { buildAssetCarModel } from './assetCar';
+import { MeshPhysicalNodeMaterial } from 'three/webgpu';
+import { keepSceneTargets } from '../rendering/tsl';
+import { decalPaint } from './paint';
 import { carbonTexture, contactShadowTexture, grilleTexture, headlightTexture, taillightTexture, tyreBumpTexture } from './carTextures';
 
 // ---------------------------------------------------------------- materials
 
 export interface CarMaterials {
-  paint: THREE.MeshPhysicalMaterial;
+  paint: MeshPhysicalNodeMaterial;
   accent: THREE.MeshPhysicalMaterial;
-  glass: THREE.MeshPhysicalMaterial;
+  glass: THREE.MeshPhysicalMaterial | MeshPhysicalNodeMaterial;
   trim: THREE.MeshStandardMaterial;
   chrome: THREE.MeshStandardMaterial;
   tire: THREE.MeshStandardMaterial;
@@ -73,7 +76,7 @@ interface PaintDims { W: number; H: number; zf: number; zr: number }
 function paintMaterial(color: string, finish: string, decal: string, secondary: string, dm: PaintDims) {
   // The base coat is fairly rough; the mirror-like gloss comes from the clear coat on top, which is
   // what gives real paint its depth: soft colour underneath, sharp reflections above.
-  const m = new THREE.MeshPhysicalMaterial({ color, clearcoat: 1, clearcoatRoughness: 0.035, roughness: 0.5, metalness: 0.0 });
+  const m = new MeshPhysicalNodeMaterial({ color, clearcoat: 1, clearcoatRoughness: 0.035, roughness: 0.5, metalness: 0.0 });
   switch (finish) {
     case 'metallic': m.metalness = 0.6; m.roughness = 0.38; m.clearcoatRoughness = 0.05; break;
     case 'matte': m.clearcoat = 0; m.roughness = 0.78; m.metalness = 0.05; break;
@@ -84,25 +87,7 @@ function paintMaterial(color: string, finish: string, decal: string, secondary: 
   m.userData.baseRoughness = m.roughness;
   // Decals painted procedurally in object space.
   const mode = { none: 0, stripes: 1, 'side-stripe': 2, number: 0, livery: 3 }[decal] ?? 0;
-  if (mode) {
-    const sec = new THREE.Color(secondary);
-    m.onBeforeCompile = (sh) => {
-      sh.uniforms.uSec = { value: sec };
-      sh.uniforms.uMode = { value: mode };
-      sh.uniforms.uDims = { value: new THREE.Vector4(dm.W / 2, dm.H, dm.zf, dm.zr) };
-      sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vObj;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvObj = position;');
-      sh.fragmentShader = sh.fragmentShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vObj;\nuniform vec3 uSec;\nuniform int uMode;\nuniform vec4 uDims;')
-        .replace('#include <color_fragment>', `#include <color_fragment>
-        float k = 0.0;
-        float ax = abs(vObj.x);
-        if (uMode == 1) { k = step(0.1, ax) * step(ax, 0.27) * step(uDims.y * 0.42, vObj.y); }
-        if (uMode == 2 || uMode == 3) { float yy = vObj.y / uDims.y; k = step(uDims.x * 0.8, ax) * step(0.3, yy) * step(yy, 0.36); }
-        if (uMode == 3) { float t = (vObj.z - uDims.z) / (uDims.w - uDims.z); float f = fract(t * 2.0 + vObj.y * 0.9); float band = step(0.2, f) * step(f, 0.38); k = max(k, band * step(uDims.x * 0.78, ax) * step(vObj.y, uDims.y * 0.58)); }
-        diffuseColor.rgb = mix(diffuseColor.rgb, uSec, k);`);
-    };
-    m.customProgramCacheKey = () => `paint-decal-${mode}`;
-  }
+  if (mode) decalPaint(m, mode, secondary, new THREE.Vector4(dm.W / 2, dm.H, dm.zf, dm.zr));
   return m;
 }
 
@@ -467,7 +452,7 @@ export function buildCarModel(v: VehicleDef, c: Cosmetics, upgrades: readonly Up
   const mats: CarMaterials = {
     paint: paintMaterial(c.primary, c.finish, c.decal, c.secondary, { W, H, zf: sh.zf, zr: sh.zr }),
     accent: new THREE.MeshPhysicalMaterial({ color: c.secondary, clearcoat: 0.9, clearcoatRoughness: 0.08, roughness: 0.45, metalness: 0.2 }),
-    glass: new THREE.MeshPhysicalMaterial({ color: tint.color, roughness: 0.02, metalness: 0, transparent: true, opacity: tint.opacity, side: THREE.DoubleSide, depthWrite: false, specularIntensity: 1 }),
+    glass: keepSceneTargets(new MeshPhysicalNodeMaterial({ color: tint.color, roughness: 0.02, metalness: 0, transparent: true, opacity: tint.opacity, side: THREE.DoubleSide, depthWrite: false, specularIntensity: 1 })),
     trim: S.trim,
     chrome: S.chrome,
     tire: S.tire,

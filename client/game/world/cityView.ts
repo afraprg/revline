@@ -16,6 +16,11 @@ import { districtBuildings, loadDistrict } from './district';
 import { leafTexture } from '../rendering/textures';
 import { chunked, cull, track, type Chunk } from './instancing';
 import { groundMaterial, type GroundUniforms } from './groundShader';
+import { MeshStandardNodeMaterial } from 'three/webgpu';
+import { Fn, positionLocal, hash, instanceIndex, max, sin, cos, vec3, uniform } from 'three/tsl';
+
+/** Wind for vegetation: time, strength (calm 1, storm ~2.5) and gustiness, shared by every tree. */
+export const WIND = { time: uniform(0), strength: uniform(1), gust: uniform(0.2) };
 
 /** Wetness shared by every ground material in the city. */
 const GROUND: GroundUniforms = { wet: { value: 0 } };
@@ -35,7 +40,7 @@ const LANES: Record<string, number> = { street: 2, avenue: 4, highway: 4, mounta
 
 function buildTerrain(w: World, step: number, root: THREE.Group) {
   const chunkCells = 64; // 128 m chunks
-  const mat = groundMaterial(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0, normalMap: normalTexture(4, 3, 16) }), 'terrain', GROUND, 0.35);
+  const mat = groundMaterial({ vertexColors: true, roughness: 0.95, metalness: 0, normalMap: normalTexture(4, 3, 16) }, 'terrain', GROUND, 0.35);
   mat.normalScale.set(0.35, 0.35);
   // World-space detail UVs.
   const grass = new THREE.Color(0x4d6a2c), grass2 = new THREE.Color(0x6a7a36), rock = new THREE.Color(0x6e6a63), sand = new THREE.Color(0xc9b58a);
@@ -213,7 +218,7 @@ function buildRoads(w: World, root: THREE.Group) {
   for (const [kind, list] of byKind) {
     const geo = mergeGeometries(list);
     const tex = roadTexture(kind, LANES[kind] ?? 2, w.roads.find((r) => r.kind === kind)!.width);
-    const mat = groundMaterial(new THREE.MeshStandardMaterial({ map: tex, roughness: 0.88, metalness: 0, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }), 'asphalt', GROUND);
+    const mat = groundMaterial({ map: tex, roughness: 0.88, metalness: 0, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }, 'asphalt', GROUND);
     const m = new THREE.Mesh(geo, mat);
     m.receiveShadow = true;
     m.name = `road:${kind}`;
@@ -221,10 +226,10 @@ function buildRoads(w: World, root: THREE.Group) {
   }
   if (walks.length) {
     const pav = paversTexture();
-    const m = new THREE.Mesh(mergeGeometries(walks), groundMaterial(new THREE.MeshStandardMaterial({ map: pav, roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }), 'paving', GROUND, 0.6));
+    const m = new THREE.Mesh(mergeGeometries(walks), groundMaterial({ map: pav, roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }, 'paving', GROUND, 0.6));
     m.receiveShadow = true;
     root.add(m);
-    const k = new THREE.Mesh(mergeGeometries(curbs), groundMaterial(new THREE.MeshStandardMaterial({ color: 0x9b9994, roughness: 0.8, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 }), 'concrete', GROUND, 0));
+    const k = new THREE.Mesh(mergeGeometries(curbs), groundMaterial({ color: 0x9b9994, roughness: 0.8, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 }, 'concrete', GROUND, 0));
     k.receiveShadow = true;
     root.add(k);
   }
@@ -252,7 +257,7 @@ function buildRoads(w: World, root: THREE.Group) {
     jGeo.push(g);
   }
   if (jGeo.length) {
-    const m = new THREE.Mesh(mergeGeometries(jGeo), groundMaterial(new THREE.MeshStandardMaterial({ map: junctionTexture(), roughness: 0.88, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }), 'asphalt', GROUND));
+    const m = new THREE.Mesh(mergeGeometries(jGeo), groundMaterial({ map: junctionTexture(), roughness: 0.88, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }, 'asphalt', GROUND));
     m.receiveShadow = true;
     root.add(m);
   }
@@ -422,9 +427,9 @@ function buildLots(w: World, root: THREE.Group) {
       const t = parkingTexture().clone();
       t.needsUpdate = true;
       t.repeat.set(lot.w / 24, lot.d / 18);
-      mat = groundMaterial(new THREE.MeshStandardMaterial({ map: t, roughness: 0.9 }), 'asphalt', GROUND);
-    } else if (lot.kind === 'park') mat = groundMaterial(new THREE.MeshStandardMaterial({ color: 0x4d6a2c, roughness: 1 }), 'terrain', GROUND, 0.3);
-    else mat = groundMaterial(new THREE.MeshStandardMaterial({ map: paversTexture(), roughness: 0.85 }), 'paving', GROUND, 0.6);
+      mat = groundMaterial({ map: t, roughness: 0.9 }, 'asphalt', GROUND);
+    } else if (lot.kind === 'park') mat = groundMaterial({ color: 0x4d6a2c, roughness: 1 }, 'terrain', GROUND, 0.3);
+    else mat = groundMaterial({ map: paversTexture(), roughness: 0.85 }, 'paving', GROUND, 0.6);
     (mat as THREE.MeshStandardMaterial).polygonOffset = true;
     (mat as THREE.MeshStandardMaterial).polygonOffsetFactor = -1;
     const g = new THREE.PlaneGeometry(lot.w, lot.d);
@@ -542,19 +547,17 @@ function buildProps(w: World, root: THREE.Group, chunks: Chunk[]) {
   const vc = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.7, metalness: 0.1 });
   const vcMetal = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.4, metalness: 0.7 });
   const wind = { value: 0 };
-  const leaves = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, map: leafTexture(), alphaTest: 0.5, side: THREE.DoubleSide });
-  // Wind: crowns sway and shiver, more the higher above the trunk they are.
-  leaves.onBeforeCompile = (sh) => {
-    sh.uniforms.uTime = wind;
-    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nuniform float uTime;').replace('#include <begin_vertex>', `#include <begin_vertex>
-      #ifdef USE_INSTANCING
-      vec3 wp = instanceMatrix[3].xyz;
-      float sway = max(0.0, position.y - 1.8) * 0.014;
-      transformed.x += (sin(uTime * 1.2 + wp.x * 0.31 + wp.z * 0.17) + 0.35 * sin(uTime * 3.3 + position.y * 1.9 + position.z * 2.3 + wp.x)) * sway;
-      transformed.z += (cos(uTime * 0.95 + wp.z * 0.29) + 0.35 * sin(uTime * 2.9 + position.x * 2.1 + wp.z)) * sway;
-      #endif`);
-  };
-  leaves.customProgramCacheKey = () => 'leaves-wind';
+  const leaves = new MeshStandardNodeMaterial({ vertexColors: true, roughness: 0.9, map: leafTexture(), alphaTest: 0.5, side: THREE.DoubleSide });
+  // Wind: crowns sway and shiver, more the higher above the trunk they are, harder in storms.
+  leaves.positionNode = Fn(() => {
+    const t = WIND.time, p = positionLocal;
+    const ph = hash(instanceIndex).mul(40);
+    const sway = max(0, p.y.sub(1.8)).mul(0.014).mul(WIND.strength);
+    const gust = sin(t.mul(0.35).add(ph.mul(0.05))).mul(0.5).add(0.5).mul(WIND.gust).add(1);
+    const dx = sin(t.mul(1.2).add(ph)).add(sin(t.mul(3.3).add(p.y.mul(1.9)).add(p.z.mul(2.3)).add(ph)).mul(0.35)).mul(sway).mul(gust);
+    const dz = cos(t.mul(0.95).add(ph.mul(1.3))).add(sin(t.mul(2.9).add(p.x.mul(2.1)).add(ph)).mul(0.35)).mul(sway).mul(gust);
+    return p.add(vec3(dx, 0, dz));
+  })();
   const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), pv = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
   const c = new THREE.Color();
   const night: { lamp: THREE.MeshStandardMaterial; pools: THREE.InstancedMesh | null; signals: THREE.MeshStandardMaterial[]; signalMeshes: { mesh: THREE.InstancedMesh; color: number; phase: number[] }[]; wind: { value: number } } = {
@@ -813,6 +816,7 @@ export function buildCity(preset: PresetConfig): CityView {
     update(t: number, camPos: THREE.Vector3) {
       waterNormal.offset.set((t * 0.004) % 1, (t * 0.0025) % 1);
       night.wind.value = t;
+      WIND.time.value = t;
       cull(chunks, camPos, preset.propDistance);
       // Traffic signals: 14 s cycle, two phases for crossing directions.
       const cycle = (t % 28) / 28;

@@ -18,6 +18,9 @@
     "test:e2e": "playwright test",
     "loadtest": "tsx scripts/loadtest.ts",
     "assets": "node scripts/assets/generate.mjs",
+    "assets:characters": "node scripts/assets/characters.mjs",
+    "assets:animations": "node scripts/assets/animations.mjs",
+    "perf": "tsx scripts/perf.ts",
     "shots": "tsx scripts/shots.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
@@ -45,5 +48,9 @@
     "typescript": "^5.9.3",
     "vite": "^8.4.2",
     "vitest": "^5.1.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "fsevents@2.3.3": true
   }
 }

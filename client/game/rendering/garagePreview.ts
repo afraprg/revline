@@ -8,7 +8,10 @@
 import * as THREE from 'three';
 import { overlayDetail } from '../assets/assets';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { Reflector } from 'three/examples/jsm/objects/Reflector.js';
+import { WebGPURenderer, PMREMGenerator, MeshStandardNodeMaterial } from 'three/webgpu';
+import { reflector, texture, uv, vec2 } from 'three/tsl';
+import { gpuCaps, pickBackend } from './gpu';
+import { SHADOW_LAYER } from './materials';
 import { buildCarModel, type CarModel } from '../vehicles/carModel';
 import { loadVehicleAssets, vehicleAssetEvents } from '../vehicles/vehicleAssets';
 import type { GarageConfig } from '../../../shared/upgrade-catalog/garage';
@@ -57,50 +60,60 @@ function blotches(ctx: CanvasRenderingContext2D, w: number, h: number, seed: num
 }
 
 export class GaragePreview {
-  private renderer: THREE.WebGLRenderer;
+  private renderer: WebGPURenderer;
   private scene = new THREE.Scene();
   private camera = new THREE.PerspectiveCamera(34, 1, 0.1, 120);
   private controls: OrbitControls;
   private model: CarModel | null = null;
   private key = '';
-  private raf = 0;
   private ro: ResizeObserver;
   private spin = 0.68;
   private interacted = false;
-  private mirror: Reflector | null = null;
+  private mirror: THREE.Object3D | null = null;
   private goal: { pos: THREE.Vector3; target: THREE.Vector3 } | null = null;
   private disposables: { dispose(): void }[] = [];
   private fitDist = 8.6;
   private disposed = false;
 
   constructor(private canvas: HTMLCanvasElement) {
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: 'high-performance' });
+    // Same backend choice as the street (WebGPU where a real adapter exists, WebGL 2 otherwise):
+    // the car's paint and glass are node materials that only the WebGPU renderer can draw.
+    const settingsPref = (() => { try { return JSON.parse(localStorage.getItem('revline:settings:v1') ?? '{}').backend; } catch { return undefined; } })();
+    this.renderer = new WebGPURenderer({ canvas, antialias: true, alpha: false, powerPreference: 'high-performance', forceWebGL: pickBackend(settingsPref ?? 'auto', gpuCaps()) === 'webgl2' });
     this.renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.84;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.scene.background = new THREE.Color(0x07080a);
     this.scene.fog = new THREE.Fog(0x07080a, 22, 46);
     this.buildRoom();
-    // Reflections come from the room itself.
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    const env = pmrem.fromScene(this.scene, 0.03, 0.1, 80, { position: new THREE.Vector3(0, 1.3, 0) } as never);
-    this.scene.environment = env.texture;
-    this.scene.environmentIntensity = 0.85;
-    this.disposables.push(env);
-    pmrem.dispose();
     this.buildFloorMirror();
-    // A photographed workshop for the reflections in the paint once it has loaded (Poly Haven, CC0).
-    void loadEnvironment('garage').then((e) => {
-      if (!e || this.disposed) return;
-      const pm = new THREE.PMREMGenerator(this.renderer);
-      const rt = pm.fromEquirectangular(e.texture);
-      pm.dispose();
-      this.scene.environment = rt.texture;
-      this.scene.environmentIntensity = 0.36;
-      this.disposables.push(rt);
+    void this.renderer.init().then(() => {
+      if (this.disposed) return;
+      // Reflections come from the room itself (captured before the car and mirror are added).
+      const pmrem = new PMREMGenerator(this.renderer);
+      const mirror = this.mirror;
+      if (mirror) mirror.visible = false;
+      const env = pmrem.fromScene(this.scene, 0.03, 0.1, 80, { position: new THREE.Vector3(0, 1.3, 0) });
+      if (mirror) mirror.visible = true;
+      if (!this.scene.environment) {
+        this.scene.environment = env.texture;
+        this.scene.environmentIntensity = 0.85;
+      }
+      this.disposables.push(env);
+      pmrem.dispose();
+      // A photographed workshop for the reflections in the paint once it has loaded (Poly Haven, CC0).
+      void loadEnvironment('garage').then((e) => {
+        if (!e || this.disposed) return;
+        const pm = new PMREMGenerator(this.renderer);
+        const rt = pm.fromEquirectangular(e.texture);
+        pm.dispose();
+        this.scene.environment = rt.texture;
+        this.scene.environmentIntensity = 0.36;
+        this.disposables.push(rt);
+      });
     });
     void this.placeEquipment();
 
@@ -121,7 +134,6 @@ export class GaragePreview {
     this.resize();
     let last = performance.now();
     const loop = () => {
-      this.raf = requestAnimationFrame(loop);
       const now = performance.now(), dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       if (this.goal) {
@@ -138,7 +150,8 @@ export class GaragePreview {
       this.controls.update();
       this.renderer.render(this.scene, this.camera);
     };
-    loop();
+    // The renderer's own loop waits for the (asynchronous) backend start-up.
+    void this.renderer.setAnimationLoop(loop);
   }
 
   // ------------------------------------------------------------------ room
@@ -209,6 +222,7 @@ export class GaragePreview {
     const key = new THREE.SpotLight(0xfff4e6, 260, 30, 0.72, 0.75, 1.6);
     key.position.set(2.6, HEIGHT - 1.4, 3.2);
     key.castShadow = true;
+    key.shadow.camera.layers.enable(SHADOW_LAYER); // the car's shadow stand-in
     key.shadow.mapSize.set(2048, 2048);
     key.shadow.bias = -0.00025;
     key.shadow.radius = 6;
@@ -436,10 +450,11 @@ export class GaragePreview {
 
   /** Polished concrete: a true mirror under a mostly opaque slab, so reflections are soft but real. */
   private buildFloorMirror() {
-    const mirror = new Reflector(new THREE.PlaneGeometry(HALF * 2, HALF * 2), { textureWidth: 1024, textureHeight: 1024, clipBias: 0.003, color: 0x6a6a6a });
-    mirror.rotation.x = -Math.PI / 2;
-    this.scene.add(mirror);
-    this.mirror = mirror;
+    // A planar reflection at half resolution, blended under a mostly opaque slab, so reflections are soft but real.
+    const mirror = reflector({ resolutionScale: 0.5 });
+    mirror.target.rotateX(-Math.PI / 2);
+    this.scene.add(mirror.target);
+    this.mirror = mirror.target;
     const tex = canvasTexture(1024, 1024, (ctx) => {
       ctx.fillStyle = '#4e5054';
       ctx.fillRect(0, 0, 1024, 1024);
@@ -473,12 +488,17 @@ export class GaragePreview {
       ctx.lineWidth = 0.2 * s;
       for (const dx of [-0.78, 0.78]) { ctx.beginPath(); ctx.moveTo(cx + dx * s, 0); ctx.bezierCurveTo(cx + dx * s, 300, cx + dx * s * 1.1, 380, cx + dx * s, 430); ctx.stroke(); }
     });
-    const slab = new THREE.Mesh(new THREE.PlaneGeometry(HALF * 2, HALF * 2), new THREE.MeshStandardMaterial({ map: tex, roughness: 0.38, metalness: 0.05, transparent: true, opacity: 0.94 }));
+    const slabMat = new MeshStandardNodeMaterial({ map: tex, roughness: 0.38, metalness: 0.05 });
+    // Polished concrete: a little of the mirror, slightly smeared by the surface's own grain.
+    const grain = texture(tex, uv().mul(7)).r.sub(0.3).mul(0.012);
+    mirror.uvNode = mirror.uvNode!.add(vec2(grain, grain.mul(0.7)));
+    slabMat.emissiveNode = mirror.rgb.mul(0.085);
+    const slab = new THREE.Mesh(new THREE.PlaneGeometry(HALF * 2, HALF * 2), slabMat);
     slab.rotation.x = -Math.PI / 2;
     slab.position.y = 0.004;
     slab.receiveShadow = true;
     this.scene.add(slab);
-    this.disposables.push(tex, slab.geometry, slab.material as THREE.Material, mirror.geometry, { dispose: () => mirror.dispose() });
+    this.disposables.push(tex, slab.geometry, slabMat, { dispose: () => mirror.dispose() });
   }
 
   // ------------------------------------------------------------------ camera
@@ -540,7 +560,7 @@ export class GaragePreview {
   dispose() {
     this.disposed = true;
     vehicleAssetEvents.removeEventListener('change', this.onAssets);
-    cancelAnimationFrame(this.raf);
+    void this.renderer.setAnimationLoop(null);
     this.ro.disconnect();
     this.controls.dispose();
     this.model?.dispose();

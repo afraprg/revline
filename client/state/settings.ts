@@ -1,12 +1,23 @@
 // Local player settings (graphics, audio, controls), persisted in localStorage.
 
-export type GraphicsPreset = 'low' | 'medium' | 'high' | 'ultra';
+import type { GraphicsPreset, GraphicsOptions } from '../game/rendering/quality';
+import type { BackendPref, GpuTier } from '../game/rendering/gpu';
+
+export type { GraphicsPreset, GraphicsOptions, BackendPref };
 export type CameraMode = 'chase' | 'close' | 'hood' | 'cockpit' | 'cinematic';
 export type BindAction =
   | 'throttle' | 'brake' | 'left' | 'right' | 'handbrake' | 'nitro' | 'shiftUp' | 'shiftDown' | 'camera' | 'horn' | 'lights' | 'lookback' | 'reset' | 'map' | 'menu' | 'debug';
 
 export interface Settings {
   graphics: GraphicsPreset;
+  /** Set once the player picks a preset; until then the preset follows the detected GPU. */
+  graphicsChosen: boolean;
+  /** Per-option overrides on top of the preset (Advanced graphics). */
+  graphicsOptions: GraphicsOptions;
+  /** Rendering backend: WebGPU where available (auto), or force one. Applies on reload. */
+  backend: BackendPref;
+  /** Frame-rate cap in fps (0: the display's refresh rate). */
+  fpsLimit: number;
   /** Lower the render resolution automatically to hold the frame rate. */
   dynamicResolution: boolean;
   volumes: { master: number; engine: number; environment: number; music: number; sfx: number };
@@ -51,6 +62,16 @@ export const ACTION_LABELS: Record<BindAction, string> = {
   map: 'Full map', menu: 'Menu', debug: 'Debug overlay',
 };
 
+/**
+ * The first preset for a detected GPU tier (adaptive quality refines it from measured frame times).
+ * On the WebGL 2 fallback a fast GPU starts on Medium: ANGLE spends more CPU time per draw, and High
+ * runs at 35-40 fps there at 1080p on an M1 Pro, against 59 fps on WebGPU.
+ */
+export function presetForTier(tier: GpuTier, backend: 'webgpu' | 'webgl2' = 'webgpu'): GraphicsPreset {
+  if (tier === 'high') return backend === 'webgl2' ? 'medium' : 'high';
+  return tier === 'mid' ? 'medium' : 'low';
+}
+
 function detectPreset(): GraphicsPreset {
   if (typeof navigator === 'undefined') return 'medium';
   const mobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && innerWidth < 1100);
@@ -72,6 +93,10 @@ const KEY = 'revline:settings:v1';
 export function loadSettings(): Settings {
   const base: Settings = {
     graphics: detectPreset(),
+    graphicsChosen: false,
+    graphicsOptions: {},
+    backend: 'auto',
+    fpsLimit: 0,
     dynamicResolution: true,
     volumes: { master: 0.8, engine: 0.8, environment: 0.6, music: 0.4, sfx: 0.8 },
     muted: false,
@@ -89,7 +114,9 @@ export function loadSettings(): Settings {
     const raw = localStorage.getItem(KEY);
     if (!raw) return base;
     const s = JSON.parse(raw) as Partial<Settings>;
-    return { ...base, ...s, volumes: { ...base.volumes, ...s.volumes }, bindings: { ...base.bindings, ...s.bindings }, cameraFeel: { ...base.cameraFeel, ...s.cameraFeel } };
+    // Saves from before graphicsChosen existed: a stored preset was the player's own choice.
+    if (s.graphics && s.graphicsChosen === undefined) s.graphicsChosen = true;
+    return { ...base, ...s, graphicsOptions: { ...s.graphicsOptions }, volumes: { ...base.volumes, ...s.volumes }, bindings: { ...base.bindings, ...s.bindings }, cameraFeel: { ...base.cameraFeel, ...s.cameraFeel } };
   } catch {
     return base;
   }

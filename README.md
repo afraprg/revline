@@ -7,8 +7,8 @@ Sprint, Time Trial, Drag and Free Roam. One host runs everything on their own ma
 join with a link in a normal browser and need no accounts, installs or cloud services.
 
 <p align="center">
-  <img src="docs/screenshots/readme/race.gif" width="520" alt="On the Downtown Circuit, the red car pulls alongside a blue rival, runs side by side with it through a corner and comes out ahead, from sixth to fifth">
-  <br><sub>An overtake in a corner on the Downtown Circuit, recorded in the game: the red car goes round the blue one, from sixth to fifth. The other five cars are headless bots racing over the network.</sub>
+  <img src="docs/screenshots/readme/race.gif" width="520" alt="On the Downtown Circuit, the red car closes on two rivals, takes the inside of a corner past the white car and comes out ahead, from sixth to fifth">
+  <br><sub>An overtake in a corner on the Downtown Circuit, recorded in the game: the red car takes the inside of the white one, from sixth to fifth. The other five cars are headless bots racing over the network.</sub>
 </p>
 
 ![Racing through downtown Port Revel, with the pit bay ahead on the right](docs/screenshots/readme/04-race.jpg)
@@ -42,7 +42,9 @@ join with a link in a normal browser and need no accounts, installs or cloud ser
 
 ## Quick start
 
-Requirements: **Node 20+** and a WebGL2 browser (recent Chrome, Edge, Firefox or Safari).
+Requirements: **Node 20+** and a recent Chrome, Edge, Firefox or Safari. The game renders with
+**WebGPU** where the browser has it and falls back to **WebGL 2** automatically (or pick one under
+Settings → Graphics); nothing extra is installed.
 
 ```bash
 npm install
@@ -73,8 +75,8 @@ To retake the README screenshots, run `npm run dev` and then:
 npx tsx scripts/readme-shots.ts
 ```
 
-It uses a GPU-backed Chromium and saves JPEGs to `docs/screenshots/readme/`. Use `--only pit,night`
-for a subset.
+It uses a GPU-backed Chromium on WebGPU with the High preset, and saves JPEGs to
+`docs/screenshots/readme/`. Use `--only pit,night` for a subset.
 
 To record the race GIF, run:
 
@@ -86,8 +88,9 @@ It hosts a room in the browser and has five headless bots join over the network.
 driven by the same autopilot from the back of the grid. With `--pass`, everyone drives the same
 car and yours drives harder, so its edge is in the corners. The script records up to 70 s with
 telemetry and cuts the GIF around the place gained in the tightest corner. Not every race has a
-pass in a corner: then it exits with code 2 and writes nothing, so run it again (it took 1 in 5
-races here). Without `--pass` it records the start. The script needs `ffmpeg`. The defaults
+pass in a corner: then it exits with code 2 and writes nothing, so run it again (2 races in 22
+had one in the last retake; in most, the car gains its places on the opening straight). Each try
+creates a room, and the server allows 15 an hour from one address: restart it to go on. Without `--pass` it records the start. The script needs `ffmpeg`. The defaults
 (7 s, 520 px, 10 fps) give about 6 MB; `--from`, `--secs`, `--width`, `--fps`, `--route` and
 `--time` change them.
 
@@ -195,6 +198,28 @@ It never prints your token, and it scrubs token-like strings from any ngrok outp
 
   See [docs/VEHICLE_PHYSICS.md](docs/VEHICLE_PHYSICS.md).
 
+## Graphics and city life
+
+- **Renderer:** Three.js's WebGPU renderer with node (TSL) materials, and the same materials on its
+  WebGL 2 fallback. Post-processing runs as one node graph: temporal anti-aliasing, ground-truth
+  ambient occlusion, screen-space reflections, motion blur, depth of field, bloom, eye adaptation,
+  filmic tonemapping and grading. Cascaded shadows, image-based lighting from HDR panoramas and
+  height fog with sun in-scattering light the city.
+- **GPU work:** smoke, spray, sparks and nitrous flames are GPU compute particles; rain, splashes
+  and wet roads are drawn on the GPU; pedestrians are skinned on the GPU from an animation texture.
+- **Pedestrians:** ten realistic, rigged people (CC0 MakeHuman bodies, clothes and hair; CC0
+  Quaternius motion), each recoloured per person. They walk the pavements, wait for the walk
+  signal or a gap in traffic, cross, stop to talk, phone or wait, look at fast cars, turn to a horn
+  and jump out of the way. Someone a car reaches anyway stumbles or falls over and gets up again,
+  and people nearby react. Nothing is scored, nothing is graphic, and the pedestrians are drawn by
+  each player's browser only: the server and the race never see them.
+- **Adaptive quality:** an optional governor lowers resolution, then crowd density, then the most
+  expensive effects to hold the frame rate, and only steps back up after a calm period, so it does
+  not oscillate. **F3** shows a performance overlay (backend, frame-time percentiles, CPU and GPU
+  time, draw calls, memory, pedestrians, particles), each value marked as measured or estimated.
+
+See [docs/VISUALS.md](docs/VISUALS.md) for the architecture, measurements and limitations.
+
 ## Controls
 
 | Action | Keyboard (rebindable) | Gamepad | Touch |
@@ -214,9 +239,12 @@ It never prints your token, and it scrubs token-like strings from any ngrok outp
 
 Rebind keys in **Settings → Controls**, which also switches the **gearbox** between automatic and
 manual. **Settings → Camera** turns on a **rear-view mirror** at the top of the screen. Both are
-also on the main menu under **Driving setup**. The **Graphics** tab picks Low, Medium, High or Ultra
-(auto-detected on first run). The **Audio** tab has master, engine, environment, music and effects
-volumes.
+also on the main menu under **Driving setup**. The **Graphics** tab picks Low, Medium, High, Ultra
+or Cinematic (auto-detected on first run), and each option can be set on its own: resolution scale,
+textures, shadows, reflections, anti-aliasing, ambient occlusion, motion blur, volumetric light,
+depth of field, weather effects, vegetation, pedestrian density, character quality and view
+distance, plus the renderer (WebGPU or WebGL 2), a frame limit and dynamic resolution. The **Audio**
+tab has master, engine, environment, music and effects volumes.
 
 ## Project layout
 
@@ -230,8 +258,10 @@ shared/   Code both sides run: protocol/, physics/, maps/ (procedural city and r
 tests/    unit/, integration/ (20 real WebSocket clients), e2e/ (Playwright), support/bot.ts
 scripts/  share.mjs (ngrok), loadtest.ts, build-server.mjs, shots.ts (before/after screenshots),
           readme-shots.ts and race-gif.ts (the README screenshots and GIF), perf.ts (frame-rate benchmark), racewear.ts
-          (fuel and tyre bench), duel.ts (two-bot racecraft bench), audio-check.ts, assets/
-          (optional AI texture and sound generator)
+          (fuel and tyre bench), duel.ts (two-bot racecraft bench), audio-check.ts, probe.ts,
+          cpuprofile.ts and smoke.ts (renderer checks), shaders/ (TSL sources), assets/
+          (asset pipelines: characters.mjs and animations.mjs for the pedestrians, and the
+          optional AI texture and sound generator)
 docs/     DESIGN, MULTIPLAYER, VEHICLE_PHYSICS, GAME_DESIGN, ASSETS, TESTING, VISUALS, screenshots/
           (readme/ holds the images above)
 ```
@@ -257,6 +287,10 @@ docs/     DESIGN, MULTIPLAYER, VEHICLE_PHYSICS, GAME_DESIGN, ASSETS, TESTING, VI
 - **Weather is visual.** Rain, fog and cloud are synchronised for everyone in the room but do not
   change grip; handling is the same in every weather.
 - **Mobile:** touch controls work in landscape. Phones should use Low or Medium graphics.
+- **Pedestrians are local and cosmetic.** Each player sees their own crowd; the server does not
+  simulate pedestrians, so two players never see the same person. A car never slows for them or
+  takes damage. Falls are authored animations blended with a physically driven slide, not a full
+  ragdoll.
 - **Collisions:** car-to-car collisions are resolved on the server. Because of latency you may see
   a small correction after contact.
 - **Fairness:** physics prediction means a player's own car responds instantly. Other cars are

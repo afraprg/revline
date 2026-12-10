@@ -6,7 +6,15 @@
 // everything), so shadows keep roughly a 4:1 contrast against sunlit ground on a clear noon.
 
 import * as THREE from 'three';
-import { Sky } from 'three/examples/jsm/objects/Sky.js';
+import { SkyMesh } from 'three/examples/jsm/objects/SkyMesh.js';
+import { PMREMGenerator, PointsNodeMaterial, type WebGPURenderer, type RenderTarget } from 'three/webgpu';
+import { instancedBufferAttribute, uv, smoothstep, length, float, hash, instanceIndex, time, sin, vec3, uniform, positionWorld, cameraPosition, normalize, dot, saturate, pow, exp, max, abs, select, mix, fog as fogNodeFn } from 'three/tsl';
+import { CSMShadowNode } from 'three/examples/jsm/csm/CSMShadowNode.js';
+import { SHADOW_LAYER } from '../rendering/materials';
+
+/** The sky's parameters are uniform nodes on the mesh itself. */
+type SkyU = Record<'turbidity' | 'rayleigh' | 'mieCoefficient' | 'mieDirectionalG' | 'sunPosition' | 'cloudScale' | 'cloudSpeed' | 'cloudCoverage' | 'cloudDensity' | 'cloudElevation' | 'showSunDisc', { value: any }>; // eslint-disable-line @typescript-eslint/no-explicit-any
+const skyU = (s: SkyMesh) => s as unknown as SkyU;
 import type { TimeOfDay, Weather } from '../../../shared/configuration/game';
 import { environmentNow, loadEnvironment, type EnvKey } from './environment';
 
@@ -51,25 +59,54 @@ function desaturate(c: THREE.Color, k: number) {
 }
 
 export class SkySystem {
-  readonly sky = new Sky();
+  readonly sky = new SkyMesh();
   readonly sun = new THREE.DirectionalLight(0xffffff, 3);
   readonly hemi = new THREE.HemisphereLight(0xbfd8ff, 0x5b5146, 0.7);
-  readonly stars: THREE.Points;
+  readonly stars: THREE.Sprite;
+  private starMat: PointsNodeMaterial;
   readonly state: SkyState = { night: 0, wet: 0, rain: 0, sunStrength: 1, ambient: 1, saturation: 1.06 };
   /** Prefiltered environment for materials that want their own reflection strength (car paint, glass). */
   env: THREE.Texture | null = null;
   readonly sunDir = new THREE.Vector3(0, 1, 0);
-  private envRT: THREE.WebGLRenderTarget | null = null;
+  private envRT: RenderTarget | null = null;
+  private csm: CSMShadowNode | null = null;
+  private cascades = 1;
   private flash = 0;
   private nextFlash = 8;
   private baseHemi = 0.3;
   private lightning = new THREE.Color(0xdfe8ff);
+  /** Height fog with sun in-scattering (High and up): denser in the street canyons than up at the
+   *  rooftops, and glowing towards the sun. Evaluated analytically per pixel, not ray-marched. */
+  private fogU = { color: uniform(new THREE.Color()), sun: uniform(new THREE.Color()), dir: uniform(new THREE.Vector3(0, 1, 0)), density: uniform(0.0008), falloff: uniform(0.011), scatter: uniform(0.6) };
+  private heightFog = (() => {
+    const u = this.fogU;
+    const ray = positionWorld.sub(cameraPosition);
+    const dist = length(ray);
+    const dir = ray.div(max(dist, 1e-3));
+    // Mean of exp(-k·h) along the ray from the camera's height (closed form; linear near dy = 0).
+    const k = u.falloff, h0 = max(cameraPosition.y, 0), kd = k.mul(dir.y).mul(dist);
+    const mean = exp(k.mul(h0).negate()).mul(select(abs(kd).lessThan(1e-3), float(1).sub(kd.mul(0.5)), float(1).sub(exp(kd.negate())).div(kd)));
+    const od = u.density.mul(dist);
+    const factor = float(1).sub(exp(od.mul(od).mul(mean).mul(1.6).negate()));
+    const toward = pow(saturate(dot(normalize(dir), u.dir)), 6);
+    const col = mix(u.color, u.sun, toward.mul(u.scatter));
+    return fogNodeFn(col, factor);
+  })();
+  private volumetric = false;
+
+  /** Volumetric-style height fog on or off (the graphics preset's `volumetric`). */
+  setVolumetric(on: boolean) {
+    this.volumetric = on;
+    (this.scene as THREE.Scene & { fogNode: unknown }).fogNode = on ? this.heightFog : null;
+  }
 
   constructor(private scene: THREE.Scene) {
     this.sky.scale.setScalar(20000);
     this.sky.frustumCulled = false;
     scene.add(this.sky, this.sun, this.sun.target, this.hemi);
     this.sun.castShadow = true;
+    // Shadow-only stand-ins (SHADOW_LAYER) cast here; the cascades copy this camera's layers.
+    this.sun.shadow.camera.layers.enable(SHADOW_LAYER);
     this.sun.shadow.bias = -0.00035;
     this.sun.shadow.normalBias = 0.05;
     this.sun.shadow.radius = 2.2;
@@ -81,17 +118,27 @@ export class SkySystem {
       const r = Math.sqrt(1 - u * u);
       pos.set([Math.cos(a) * r * 9000, Math.abs(u) * 9000 + 500, Math.sin(a) * r * 9000], i * 3);
     }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    this.stars = new THREE.Points(g, new THREE.PointsMaterial({ color: 0xdfe8ff, size: 13, sizeAttenuation: true, transparent: true, opacity: 0.0, depthWrite: false, fog: false }));
+    // WebGPU only draws 1-pixel point primitives, so stars are instanced camera-facing sprites.
+    const m = new PointsNodeMaterial({ transparent: true, opacity: 0, depthWrite: false, fog: false, sizeAttenuation: true });
+    m.positionNode = instancedBufferAttribute(new THREE.InstancedBufferAttribute(pos, 3));
+    const seed = hash(instanceIndex);
+    m.sizeNode = float(9).add(seed.mul(9));
+    const twinkle = sin(time.mul(seed.mul(3).add(1.5)).add(seed.mul(40))).mul(0.25).add(0.75);
+    const disc = smoothstep(0.5, 0.15, length(uv().sub(0.5)));
+    m.colorNode = vec3(0.87, 0.91, 1).mul(twinkle);
+    m.opacityNode = disc;
+    this.starMat = m;
+    this.stars = new THREE.Sprite(m as unknown as THREE.SpriteMaterial);
+    this.stars.count = n;
     this.stars.frustumCulled = false;
+    this.stars.renderOrder = -1;
     scene.add(this.stars);
   }
 
-  apply(tod: TimeOfDay, weather: Weather, renderer: THREE.WebGLRenderer, shadowMap: number, shadowRange: number, fogScale: number) {
+  apply(tod: TimeOfDay, weather: Weather, renderer: WebGPURenderer, shadowMap: number, shadowRange: number, fogScale: number, cascades = 1, camera?: THREE.PerspectiveCamera) {
     const L = LOOKS[tod] ?? LOOKS.day;
     const W = WEATHER[weather] ?? WEATHER.clear;
-    const u = this.sky.material.uniforms;
+    const u = skyU(this.sky);
     u.turbidity.value = L.turbidity + W.turbidity;
     u.rayleigh.value = L.rayleigh * (1 - W.desat * 0.6);
     u.mieCoefficient.value = L.mie * (1 + W.turbidity * 0.25);
@@ -123,12 +170,18 @@ export class SkySystem {
     desaturate(fog, W.desat);
     if (W.sun < 0.5 && L.night < 1) fog.multiplyScalar(0.8);
     this.scene.fog = new THREE.FogExp2(fog, L.fogDensity * W.fog * fogScale);
+    this.fogU.color.value.copy(fog);
+    this.fogU.density.value = L.fogDensity * W.fog * fogScale;
+    this.fogU.sun.value.set(L.sunColor).multiplyScalar(L.night >= 1 ? 0.15 : 1.6 * W.sun + 0.3).lerp(fog, W.desat * 0.6);
+    this.fogU.dir.value.copy(skySun);
+    this.fogU.scatter.value = L.night >= 1 ? 0.2 : 0.75;
+    // Rain and fog hang lower and thicker; a clear day thins out quickly with height.
+    this.fogU.falloff.value = W.fog > 2 ? 0.006 : 0.012;
     renderer.toneMappingExposure = L.exposure * (L.night >= 1 ? 1 + (W.exposure - 1) * 0.4 : W.exposure);
-    (this.stars.material as THREE.PointsMaterial).opacity = L.night >= 1 ? Math.max(0, 0.9 - coverage * 1.1) : 0;
+    this.starMat.opacity = L.night >= 1 ? Math.max(0, 0.9 - coverage * 1.1) : 0;
     this.sun.shadow.mapSize.set(shadowMap, shadowMap);
-    this.sun.shadow.map?.dispose();
-    this.sun.shadow.map = null as unknown as THREE.WebGLRenderTarget;
     this.sun.castShadow = this.sun.intensity > 0.25;
+    this.setCascades(cascades, shadowRange, camera);
     const cam = this.sun.shadow.camera;
     cam.left = cam.bottom = -shadowRange;
     cam.right = cam.top = shadowRange;
@@ -149,6 +202,30 @@ export class SkySystem {
 
   private envKey: EnvKey = 'day';
 
+  /**
+   * Cascaded shadow maps on High and up: sharp shadows near the car and shadows out to the far
+   * end of the street, from the same map size. One cascade is a single map that follows the car.
+   */
+  private setCascades(n: number, range: number, camera?: THREE.Camera) {
+    if (n === this.cascades && (n <= 1 || this.csm)) return;
+    this.cascades = n;
+    this.csm?.dispose();
+    this.csm = null;
+    const sh = this.sun.shadow as THREE.DirectionalLightShadow & { shadowNode?: unknown };
+    if (n > 1 && camera) { // a camera is required: CSM splits the main view's frustum
+      const csm = new CSMShadowNode(this.sun, { cascades: n, maxFar: range * 4.5, mode: 'practical', lightMargin: 120 });
+      csm.fade = true;
+      // The node adopts the first camera that renders it (the main view) when it is first built.
+      this.csm = csm;
+      sh.shadowNode = csm;
+    } else {
+      sh.shadowNode = undefined;
+    }
+  }
+
+  /** CSM keeps its frustums in step with the camera's projection (the chase camera's fov changes with speed). */
+  updateCascades() { if (this.csm?.camera) this.csm.updateFrustums(); }
+
   /** Turn the photographed environment so its bright (sun) side is where the game's sun is. */
   envRotation(sunAzimuth: number | null) {
     if (sunAzimuth === null) return 0;
@@ -156,12 +233,17 @@ export class SkySystem {
   }
 
   /** Reflections and ambient fill: the same sky (no sun disc), a ground band and, at night, city glow. */
-  private buildEnvironment(renderer: THREE.WebGLRenderer, L: Look, W: WeatherLook, coverage: number, key: EnvKey) {
+  private buildEnvironment(renderer: WebGPURenderer, L: Look, W: WeatherLook, coverage: number, key: EnvKey) {
+    // PMREM needs a running device: build once the renderer has started (asynchronous on WebGPU).
+    if (!renderer.hasInitialized()) {
+      void renderer.init().then(() => { if (this.envKey === key) this.buildEnvironment(renderer, L, W, coverage, key); });
+      return;
+    }
     // A photographed city environment when it is loaded; the synthetic one below until then.
     const hdr = environmentNow(key);
     if (hdr === undefined) void loadEnvironment(key).then((e) => { if (e && this.envKey === key) this.buildEnvironment(renderer, L, W, coverage, key); });
     if (hdr) {
-      const pm = new THREE.PMREMGenerator(renderer);
+      const pm = new PMREMGenerator(renderer);
       this.envRT?.dispose();
       this.envRT = pm.fromEquirectangular(hdr.texture);
       pm.dispose();
@@ -172,13 +254,13 @@ export class SkySystem {
       return;
     }
     this.scene.environmentRotation.set(0, 0, 0);
-    const u = this.sky.material.uniforms;
-    const pmrem = new THREE.PMREMGenerator(renderer);
+    const u = skyU(this.sky);
+    const pmrem = new PMREMGenerator(renderer);
     const envScene = new THREE.Scene();
-    const skyCopy = new Sky();
+    const skyCopy = new SkyMesh();
     skyCopy.scale.setScalar(1000);
-    const cu = skyCopy.material.uniforms;
-    for (const k of ['turbidity', 'rayleigh', 'mieCoefficient', 'mieDirectionalG', 'cloudScale', 'cloudElevation']) cu[k].value = u[k].value;
+    const cu = skyU(skyCopy);
+    for (const k of ['turbidity', 'rayleigh', 'mieCoefficient', 'mieDirectionalG', 'cloudScale', 'cloudElevation'] as const) cu[k].value = u[k].value;
     // Light the world with a paler sky than the one on screen: a saturated blue dome turns every
     // shadow navy, where the eye (and a camera's white balance) reads open shade as nearly neutral.
     if (L.night < 1) cu.rayleigh.value = u.rayleigh.value * THREE.MathUtils.lerp(1, 0.42, THREE.MathUtils.clamp((L.elevation - 8) / 30, 0, 1));
@@ -233,7 +315,7 @@ export class SkySystem {
     this.scene.environment = this.env;
     this.scene.environmentIntensity = L.env * (L.night >= 1 ? 1 : 1 + W.desat * 0.3);
     pmrem.dispose();
-    skyCopy.material.dispose();
+    (skyCopy.material as THREE.Material).dispose();
     envScene.traverse((o) => { const m = o as THREE.Mesh; if (m.isMesh && m !== skyCopy) { (m.material as THREE.Material).dispose(); } });
     unit.dispose();
     ground.geometry.dispose();
@@ -241,7 +323,6 @@ export class SkySystem {
 
   /** Per frame: drift the clouds, keep the dome on the camera and flash lightning in storms. */
   update(dt: number, time: number, camPos: THREE.Vector3): number {
-    this.sky.material.uniforms.time.value = time;
     this.sky.position.copy(camPos);
     this.stars.position.set(camPos.x, 0, camPos.z);
     let thunder = 0;

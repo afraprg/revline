@@ -20,15 +20,29 @@ const POOL_PER_MODEL = 10;
 const SHARE: Record<string, number> = {};
 for (const id of TRAFFIC_MODELS) SHARE[id] = (SHARE[id] ?? 0) + 1 / TRAFFIC_MODELS.length;
 
+const FWD = new THREE.Vector3();
+
 export class TrafficView {
   private readonly cars = new Map<number, Entry>();
   private readonly pool = new Map<string, { view: CarView; paint: string }[]>();
+  /** Compiles a new view's GPU pipelines in the background (the renderer's prepare). */
+  compile: ((o: THREE.Object3D) => Promise<void>) | null = null;
+  /** Views whose pipelines are compiled. A car is shown only once its view is in here. */
+  private readonly ready = new WeakSet<CarView>();
   /** Shadows only near the camera; set from the graphics preset. */
   constructor(private readonly scene: THREE.Scene, private readonly shadows: boolean) {}
 
   get count() { return this.cars.size; }
   /** Where the traffic cars are drawn (for pedestrians stepping out of the way). */
   positions(out: THREE.Vector3[]) { for (const e of this.cars.values()) out.push(e.vis.p); return out; }
+  /** Traffic cars for the pedestrian simulation: position, velocity and heading. */
+  crowdCars(out: { x: number; z: number; vx: number; vz: number; yaw: number }[]) {
+    for (const e of this.cars.values()) {
+      const f = FWD.set(0, 0, -1).applyQuaternion(e.vis.q);
+      out.push({ x: e.vis.p.x, z: e.vis.p.z, vx: e.vis.v.x, vz: e.vis.v.z, yaw: Math.atan2(f.x, f.z) });
+    }
+    return out;
+  }
 
   push(tick: number, c: CarSnap) {
     let e = this.cars.get(c.slot);
@@ -42,8 +56,20 @@ export class TrafficView {
     const cos = { ...defaultCosmetics(def.id, ''), primary: paint };
     const view = new CarView(def, cos, [], '', '#ffffff', 0, { spotLights: 0, isLocal: false });
     view.nameTag.visible = false;
-    view.root.traverse((o) => { const m = o as THREE.Mesh; if (m.isMesh) m.castShadow = this.shadows; });
+    view.root.traverse((o) => { const m = o as THREE.Mesh; if (m.isMesh) m.castShadow = this.shadows && !m.userData.noShadow; });
     this.scene.add(view.root);
+    // A new view stays hidden until its pipelines are compiled in the background: drawn before
+    // that, they compile in the middle of a frame and the game freezes for up to a second. Cars
+    // appear about 300 m away, so the wait (a few frames) is not seen.
+    // If the compile queue is slow (a throttled tab), it is shown after 1.5 s anyway: traffic is
+    // solid, and an invisible car on the road would be worse than a hitch.
+    view.root.visible = false;
+    const shown = () => {
+      if (this.ready.has(view)) return;
+      this.ready.add(view);
+      for (const e of this.cars.values()) if (e.view === view) view.root.visible = true;
+    };
+    if (this.compile) { this.compile(view.root).then(shown, shown); setTimeout(shown, 1500); } else shown();
     return view;
   }
 
@@ -58,7 +84,6 @@ export class TrafficView {
       const have = (this.pool.get(id)?.length ?? 0) + [...this.cars.values()].filter((e) => e.view.def.id === id).length;
       if (have >= want) continue;
       const paint = '#6b6e74', view = this.makeView(id, paint);
-      view.root.visible = false;
       const list = this.pool.get(id) ?? [];
       list.push({ view, paint });
       this.pool.set(id, list);
@@ -74,7 +99,7 @@ export class TrafficView {
     if (parked) {
       view = parked.view;
       repaint(view, parked.paint, look.paint);
-      view.root.visible = true;
+      view.root.visible = this.ready.has(view);
     } else view = this.makeView(def.id, look.paint);
     const e: Entry = {
       view, paint: look.paint, buf: new SnapshotBuffer(), sample: emptySample(), lastSeen: performance.now(),

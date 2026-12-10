@@ -1,5 +1,6 @@
 // Captures the README screenshots from a running dev server (npm run dev) with a GPU-backed
-// Chromium: menu, lobby, garage, races by day, sunset, night and rain, the city map and a pit stop.
+// Chromium (WebGPU, High preset): menu, lobby, garage, races by day, sunset, night and rain, the
+// city map and a pit stop.
 // Saved as JPEG (small enough to keep in the repository) in docs/screenshots/readme/.
 //
 //   npx tsx scripts/readme-shots.ts [--url http://localhost:8080] [--only pit,night]
@@ -65,9 +66,9 @@ async function pitIn(page: Page) {
 }
 
 async function main() {
-  const browser = await chromium.launch({ headless: true, args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-webgl', '--autoplay-policy=no-user-gesture-required'] });
+  const browser = await chromium.launch({ headless: true, args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-webgl', '--enable-unsafe-webgpu', '--autoplay-policy=no-user-gesture-required'] });
   const ctx = await browser.newContext({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
-  await ctx.addInitScript(`try { const k='revline:settings:v1'; const s=JSON.parse(localStorage.getItem(k)||'{}'); s.graphics='high'; s.dynamicResolution=false; s.volumes={master:0,engine:0,environment:0,music:0,sfx:0}; localStorage.setItem(k, JSON.stringify(s)); } catch {}`);
+  await ctx.addInitScript(`try { const k='revline:settings:v1'; const s=JSON.parse(localStorage.getItem(k)||'{}'); s.graphics='high'; s.graphicsChosen=true; s.backend='webgpu'; s.dynamicResolution=false; s.volumes={master:0,engine:0,environment:0,music:0,sfx:0}; localStorage.setItem(k, JSON.stringify(s)); } catch {}`);
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.error('[page error]', e.message));
   await page.goto(url);

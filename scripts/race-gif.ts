@@ -1,6 +1,6 @@
 // Records a short race for the README as a GIF, from a running dev server (npm run dev).
 //
-// A GPU-backed Chromium hosts the room; headless bots (tests/support/bot.ts) join it over the
+// A GPU-backed Chromium (WebGPU, High preset) hosts the room; headless bots (tests/support/bot.ts) join it over the
 // network as opponents. The page's own car is driven by the same autopilot, through the game's
 // analog (touch) input, starting at the back of the grid. Frames come from Chrome's screencast
 // with their timestamps; ffmpeg turns them into a GIF with a shared palette.
@@ -42,9 +42,9 @@ const out = join('docs', 'screenshots', 'readme', 'race.gif');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
-  const browser = await chromium.launch({ headless: true, args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-webgl', '--autoplay-policy=no-user-gesture-required'] });
+  const browser = await chromium.launch({ headless: true, args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-webgl', '--enable-unsafe-webgpu', '--autoplay-policy=no-user-gesture-required'] });
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
-  await ctx.addInitScript(`try { const k='revline:settings:v1'; const s=JSON.parse(localStorage.getItem(k)||'{}'); s.graphics='high'; s.dynamicResolution=false; s.volumes={master:0,engine:0,environment:0,music:0,sfx:0}; localStorage.setItem(k, JSON.stringify(s)); } catch {}`);
+  await ctx.addInitScript(`try { const k='revline:settings:v1'; const s=JSON.parse(localStorage.getItem(k)||'{}'); s.graphics='high'; s.graphicsChosen=true; s.backend='webgpu'; s.dynamicResolution=false; s.volumes={master:0,engine:0,environment:0,music:0,sfx:0}; localStorage.setItem(k, JSON.stringify(s)); } catch {}`);
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.error('[page error]', e.message));
   await page.goto(url);

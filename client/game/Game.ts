@@ -15,15 +15,20 @@ import { VEHICLE_BY_ID } from '../../shared/vehicle-catalog/vehicles';
 import { wrongWay } from '../../shared/race/progress';
 import { pitsOn } from '../../shared/race/wear';
 import { getState, subscribe, onGameEvent, setState, toast } from '../state/store';
-import type { CameraMode, GraphicsPreset } from '../state/settings';
+import { presetForTier, type CameraMode, type GraphicsPreset } from '../state/settings';
+import { probeGpu, pickBackend } from './rendering/gpu';
+import { CAR_WEATHER } from './vehicles/paint';
+import { WIND } from './world/cityView';
 import { Renderer } from './rendering/renderer';
+import { worldKey } from './rendering/quality';
 import { SkySystem } from './world/sky';
 import { buildCity, type CityView } from './world/cityView';
 import { RaceView } from './world/raceView';
-import { CarView, PLAYER_COLORS, type CarVisualState } from './vehicles/carView';
+import { CarView, PLAYER_COLORS, headlightPool, type CarVisualState } from './vehicles/carView';
 import { Effects } from './rendering/effects';
 import { TrafficView } from './world/trafficView';
-import { Pedestrians } from './world/pedestrians';
+import { Crowd } from './world/crowd';
+import type { Car as CrowdCar, Horn } from './world/crowd/sim';
 import { TRAFFIC_DENSITY, isTrafficSlot } from '../../shared/race/traffic';
 import { CameraRig, CAMERA_LABEL, type CamTarget } from './cameras/cameraRig';
 import { InputManager, type OneShot } from './controls/input';
@@ -83,6 +88,23 @@ export interface HudState {
 export interface Metrics {
   fps: number; frameMs: number; rtt: number; snapshotsPerSec: number; kbpsIn: number; corrections: number; lastCorrection: number;
   pendingInputs: number; calls: number; triangles: number; cars: number; renderDelayMs: number; serverTick: number; ticksPerFrame: number; renderScale: number;
+  /** Detail for the performance overlay, refreshed four times a second. */
+  perf: PerfDetail;
+}
+
+/** -1 marks a value this browser cannot measure. */
+export interface PerfDetail {
+  backend: string;
+  /** Frame interval percentiles over the last 240 frames, ms (measured). */
+  p50: number; p95: number; p99: number;
+  /** GPU time per frame from timestamp queries, ms (measured; -1 unavailable). */
+  gpuMs: number;
+  textures: number; textureMB: number; bufferMB: number; programs: number; computeCalls: number;
+  /** Particles alive (estimated on the CPU from spawn times and lifetimes). */
+  particles: number;
+  peds: { agents: number; visible: number; near: number; thinks: number };
+  traffic: number;
+  governor: { scale: number; crowd: number; shed: number; changes: number; on: boolean };
 }
 
 interface CarEntry {
@@ -118,8 +140,6 @@ const tmpQ = new THREE.Quaternion();
 function configKey(p: PlayerView) { return `${p.name}|${JSON.stringify(p.config)}`; }
 
 
-/** Pedestrians drawn around the camera, per graphics preset. */
-const PED_COUNT: Record<GraphicsPreset, number> = { low: 0, medium: 40, high: 70, ultra: 100 };
 export class Game {
   readonly scene = new THREE.Scene();
   readonly camera = new THREE.PerspectiveCamera(62, 1, 0.1, 3000);
@@ -128,7 +148,7 @@ export class Game {
   city: CityView | null = null;
   effects!: Effects;
   traffic!: TrafficView;
-  peds: Pedestrians | null = null;
+  peds: Crowd | null = null;
   raceView: RaceView | null = null;
   private raceKey = '';
   readonly rig = new CameraRig(this.camera);
@@ -160,7 +180,10 @@ export class Game {
     gateAngle: null, gateDist: 0, gateIndex: 0, gateCount: 0, finished: false, camera: 'Chase', x: 0, z: 0, yaw: 0, others: [],
     surface: Surface.Road, inTunnel: false,
   };
-  readonly metrics: Metrics = { fps: 0, frameMs: 0, rtt: 0, snapshotsPerSec: 0, kbpsIn: 0, corrections: 0, lastCorrection: 0, pendingInputs: 0, calls: 0, triangles: 0, cars: 0, renderDelayMs: NET.INTERP_DELAY_MS, serverTick: 0, ticksPerFrame: 0, renderScale: 1 };
+  readonly metrics: Metrics = { fps: 0, frameMs: 0, rtt: 0, snapshotsPerSec: 0, kbpsIn: 0, corrections: 0, lastCorrection: 0, pendingInputs: 0, calls: 0, triangles: 0, cars: 0, renderDelayMs: NET.INTERP_DELAY_MS, serverTick: 0, ticksPerFrame: 0, renderScale: 1,
+    perf: { backend: '', p50: 0, p95: 0, p99: 0, gpuMs: -1, textures: 0, textureMB: 0, bufferMB: 0, programs: 0, computeCalls: 0, particles: 0, peds: { agents: 0, visible: 0, near: 0, thinks: 0 }, traffic: 0, governor: { scale: 1, crowd: 1, shed: 0, changes: 0, on: false } },
+  };
+  private perfAt = 0;
   private listeners = new Set<() => void>();
   private localOut: { slip: number[] } = { slip: [0, 0, 0, 0] };
 
@@ -170,14 +193,27 @@ export class Game {
   attach(canvas: HTMLCanvasElement) {
     if (this.renderer) return;
     const s = getState().settings;
-    this.renderer = new Renderer(canvas, s.graphics, this.scene, this.camera);
+    this.renderer = new Renderer(canvas, s.graphics, this.scene, this.camera, { backend: s.backend, options: s.graphicsOptions });
     this.renderer.dynamic = s.dynamicResolution;
+    this.renderer.fpsLimit = s.fpsLimit;
+    // Identify the GPU (for the overlay) and, until the player picks one, start on a preset that suits it.
+    void probeGpu().then((caps) => {
+      const st = getState();
+      if (!st.settings.graphicsChosen && caps.tier !== 'mid') {
+        // The choice of backend, or the one running if WebGPU already failed to start.
+        const backend = this.renderer.activeBackend === 'webgl2' ? 'webgl2' : pickBackend(st.settings.backend, caps);
+        const g = presetForTier(caps.tier, backend);
+        if (g !== st.settings.graphics) setState({ settings: { ...st.settings, graphics: g } });
+      }
+    });
     // Optional generated textures and sounds; everything has a procedural fallback.
     vehicleAssetEvents.addEventListener('change', () => { this.rebuildCars(); if (this.showcase) { const id = this.showcase.id; this.showcase.view.root.removeFromParent(); this.showcase.view.dispose(); this.showcase = null; this.buildShowcase(); } });
     void loadAssets();
     this.sky = new SkySystem(this.scene);
-    this.effects = new Effects(this.scene, this.renderer.preset.particles);
+    headlightPool(this.scene, this.renderer.preset.carLights);
+    this.effects = new Effects(this.scene, this.renderer.preset.particles, this.renderer.renderer, this.renderer.preset.weather === 'high');
     this.traffic = new TrafficView(this.scene, this.renderer.preset.shadows);
+    this.traffic.compile = (o) => this.renderer.prepare(o);
     this.makePedestrians();
     this.input = new InputManager(s.bindings);
     this.input.onShot = (a) => this.shot(a);
@@ -197,7 +233,8 @@ export class Game {
     subscribe(() => {
       const st = getState();
       if (st.settings !== prevSettings) {
-        if (st.settings.graphics !== prevSettings.graphics) this.setPreset(st.settings.graphics);
+        if (st.settings.graphics !== prevSettings.graphics || st.settings.graphicsOptions !== prevSettings.graphicsOptions) this.setPreset(st.settings.graphics);
+        this.renderer.fpsLimit = st.settings.fpsLimit;
         if (st.settings.dynamicResolution !== prevSettings.dynamicResolution) this.renderer.setDynamic(st.settings.dynamicResolution);
         if (st.settings.bindings !== prevSettings.bindings) this.input.setBindings(st.settings.bindings);
         if (st.settings.volumes !== prevSettings.volumes || st.settings.muted !== prevSettings.muted) audio.setVolumes(st.settings.volumes, st.settings.muted);
@@ -218,7 +255,8 @@ export class Game {
       console.info(`[revline] city ready in ${Math.round(performance.now() - t0)} ms`, this.city.stats);
       this.ready = true;
       this.listeners.forEach((l) => l());
-      this.renderer.renderer.compile(this.scene, this.camera);
+      // Compile every shader before it is first seen (asynchronous on both backends, so no hitch).
+      void this.renderer.ready.then(() => this.renderer.precompile());
     }, 60);
     this.running = true;
     this.last = performance.now();
@@ -228,11 +266,14 @@ export class Game {
   setConnection(c: Connection) { this.conn = c; }
 
   setPreset(p: GraphicsPreset) {
-    this.renderer.configure(p);
+    const before = this.renderer.preset;
+    this.renderer.configure(p, getState().settings.graphicsOptions);
+    headlightPool(this.scene, this.renderer.preset.carLights);
+    const worldChanged = worldKey(before) !== worldKey(this.renderer.preset);
     this.applyTimeOfDay(this.tod, this.weather, true);
     this.renderer.setNight(this.night);
     this.renderer.setGrade(this.sky.state.saturation);
-    if (this.city) {
+    if (this.city && worldChanged) {
       this.city.root.removeFromParent();
       disposeTree(this.city.root);
       this.city = buildCity(this.renderer.preset);
@@ -245,6 +286,7 @@ export class Game {
     this.traffic.clear();
     this.makePedestrians();
     this.effects.setViewport(innerHeight * this.renderer.renderer.getPixelRatio(), this.camera.fov);
+    void this.renderer.precompile();
   }
 
   private applyTimeOfDay(tod: TimeOfDay, weather: Weather = this.weather, force = false) {
@@ -252,13 +294,25 @@ export class Game {
     this.tod = tod;
     this.weather = weather;
     const p = this.renderer.preset;
-    this.sky.apply(tod, weather, this.renderer.renderer, p.shadowMap, p.shadowRange, p.fog);
+    this.sky.setVolumetric(p.volumetric);
+    this.sky.apply(tod, weather, this.renderer.renderer, p.shadowMap, p.shadowRange, p.fog, p.shadows ? p.cascades : 1, this.camera);
+    // Cars bead with rain and collect road grime in the wet; trees sway harder in storms.
+    CAR_WEATHER.wet.value = this.sky.state.wet;
+    CAR_WEATHER.grime.value = this.sky.state.rain > 0.5 ? 0.35 : this.sky.state.wet > 0 ? 0.15 : 0.05;
+    WIND.strength.value = 1 + this.sky.state.rain * 1.4 + (weather === 'cloudy' ? 0.4 : 0);
+    WIND.gust.value = 0.2 + this.sky.state.rain * 0.5;
+    this.renderer.setWet(this.sky.state.wet);
     this.night = this.sky.state.night;
     this.city?.setNight(this.night);
     this.city?.setWet(this.sky.state.wet);
     this.renderer.setNight(this.night);
     this.renderer.setGrade(this.sky.state.saturation);
-    if (this.effects) { this.effects.light = this.sky.state.ambient; this.effects.setRain(this.sky.state.rain, this.sky.state.ambient); }
+    if (this.effects) {
+      this.effects.light = this.sky.state.ambient;
+      this.effects.setSun(this.sky.sunDir, this.sky.state.sunStrength);
+      this.effects.setDensity(p.weather === 'high' ? 1 : 0.45);
+      this.effects.setRain(this.sky.state.rain, this.sky.state.ambient);
+    }
     this.camera.far = p.viewDistance * 1.6;
     this.camera.updateProjectionMatrix();
   }
@@ -319,8 +373,9 @@ export class Game {
     const def = VEHICLE_BY_ID.get(p.config.vehicleId)!;
     const color = PLAYER_COLORS[p.slot % PLAYER_COLORS.length];
     const view = new CarView(def, p.config.cosmetics, p.config.upgrades, p.name, color, p.slot + 1, { spotLights: isLocal ? this.renderer.preset.carLights : 0, isLocal });
-    view.root.traverse((o) => { const m = o as THREE.Mesh; if (m.isMesh) { m.castShadow = this.renderer.preset.shadows && (isLocal || true); } });
+    view.root.traverse((o) => { const m = o as THREE.Mesh; if (m.isMesh) m.castShadow = this.renderer.preset.shadows && !m.userData.noShadow; });
     this.scene.add(view.root);
+    this.reveal(view, isLocal);
     const e: CarEntry = {
       slot: p.slot, key: configKey(p), view, buf: new SnapshotBuffer(), sample: emptySample(), lastSeen: performance.now(), voice: null, flags: 0, dist: 0, slip: 0,
       vis: { p: new THREE.Vector3(), q: new THREE.Quaternion(), v: new THREE.Vector3(), steer: 0, rpm: 0, gear: 1, throttle: 0, braking: false, reversing: false, lights: false, nitro: false, ghost: false, damage: 0 },
@@ -329,12 +384,23 @@ export class Game {
     return e;
   }
 
+  /**
+   * Compiles a new car's GPU pipelines in the background; the car stays hidden until then (drawn
+   * sooner, its pipelines would compile in the middle of a frame: a freeze of up to a second). Your
+   * own car goes to the front of the queue: a few frames at the start of the intro flyover.
+   */
+  private reveal(view: CarView, isLocal: boolean) {
+    this.renderer.reveal(view.root, isLocal);
+  }
+
   /** Production vehicle bodies arrived: give every car on the road its new body, keeping its state. */
   /** Pedestrians sized for the graphics preset. */
   private makePedestrians() {
-    if (this.peds) { this.peds.mesh.removeFromParent(); this.peds.dispose(); }
-    this.peds = new Pedestrians(PED_COUNT[getState().settings.graphics]);
-    this.scene.add(this.peds.mesh);
+    const p = this.renderer.preset;
+    if (this.peds) { this.peds.group.removeFromParent(); this.peds.dispose(); }
+    this.peds = new Crowd(p.pedestrians, p.nearCharacters, p.characters, p.shadows);
+    this.peds.compile = (o) => this.renderer.prepare(o);
+    this.scene.add(this.peds.group);
   }
 
   private rebuildCars() {
@@ -342,11 +408,13 @@ export class Game {
     for (const e of this.cars.values()) {
       const old = e.view;
       const isLocal = this.local?.slot === e.slot;
-      const view = new CarView(old.def, old.cosmetics, old.upgrades, old.name, old.color, e.slot + 1, { spotLights: isLocal ? this.renderer.preset.carLights : 0, isLocal });
-      view.root.traverse((o) => { const m = o as THREE.Mesh; if (m.isMesh) m.castShadow = this.renderer.preset.shadows; });
+      // The old view goes first: it hands its headlight spots back for the new one to take.
       old.root.removeFromParent();
       old.dispose();
+      const view = new CarView(old.def, old.cosmetics, old.upgrades, old.name, old.color, e.slot + 1, { spotLights: isLocal ? this.renderer.preset.carLights : 0, isLocal });
+      view.root.traverse((o) => { const m = o as THREE.Mesh; if (m.isMesh) m.castShadow = this.renderer.preset.shadows && !m.userData.noShadow; });
       this.scene.add(view.root);
+      this.reveal(view, isLocal);
       e.view = view;
     }
   }
@@ -435,7 +503,7 @@ export class Game {
     const cfg = defaultConfig(def.id, 'REVLINE');
     const view = new CarView(def, cfg.cosmetics, [], '', '#fff', 7, { isLocal: true });
     view.nameTag.visible = false;
-    view.root.traverse((o) => { const m = o as THREE.Mesh; if (m.isMesh) m.castShadow = this.renderer.preset.shadows; });
+    view.root.traverse((o) => { const m = o as THREE.Mesh; if (m.isMesh) m.castShadow = this.renderer.preset.shadows && !m.userData.noShadow; });
     // A quiet stretch of the downtown circuit's start straight.
     const g = getRoute('downtown').grid[0];
     const w = getWorld();
@@ -444,6 +512,7 @@ export class Game {
     const st: CarVisualState = { p, q, v: new THREE.Vector3(), steer: 0, rpm: 0, gear: 1, throttle: 0, braking: false, reversing: false, lights: true, nitro: false, ghost: false, damage: 0 };
     view.update(st, 0.5, 5, this.night);
     this.scene.add(view.root);
+    void this.renderer.prepare(view.root);
     this.showcase = { id: def.id, view, p, yaw: g.yaw, t0: this.time };
   }
 
@@ -533,6 +602,8 @@ export class Game {
   private frame = (now: number) => {
     if (!this.running) return;
     requestAnimationFrame(this.frame);
+    // Frame limiter: skip this display refresh entirely (the simulation catches up next frame).
+    if (this.renderer && !this.renderer.due(now)) return;
     const raw = Math.max(0, (now - this.last) / 1000);
     const dt = Math.min(0.1, raw); // visuals and effects
     this.last = now;
@@ -564,21 +635,27 @@ export class Game {
     this.metrics.ticksPerFrame = ticks;
     const alpha = this.acc / DT;
     const t0 = performance.now();
+    this.renderer.beginFrame();
     this.updateRace(room);
     this.updateCars(dt, alpha, room);
     this.updateCamera(dt);
+    this.effects.ground = this.cameraFocus().y - (this.local ? 0.5 : 10);
     this.effects.update(dt, this.camera.position);
     this.city?.update(this.time, this.camera.position);
     this.sky.follow(this.cameraFocus());
+    this.sky.updateCascades();
     if (this.sky.update(dt, this.time, this.camera.position)) audio.thunder();
     this.renderer.setSpeedBlur(this.rig.speedFactor > 0.55 ? (this.rig.speedFactor - 0.55) * 0.09 + (this.hud.nitroOn ? 0.03 : 0) : 0);
-    this.renderer.render();
+    this.renderer.render(dt);
     this.metrics.frameMs = Math.round((performance.now() - t0) * 10) / 10;
+    // Adaptive quality works from the whole frame interval (what the player sees), not CPU time alone.
+    this.renderer.observe(raw * 1000, now);
     const info = this.renderer.info();
     this.metrics.calls = info.calls;
     this.metrics.triangles = info.triangles;
     this.metrics.renderScale = this.renderer.scale;
     this.metrics.cars = this.cars.size;
+    if (now - this.perfAt > 250) { this.perfAt = now; this.updatePerf(info); }
     this.metrics.rtt = Math.round(this.conn?.rtt ?? 0);
     this.metrics.serverTick = Math.round(this.conn?.serverTick() ?? 0);
     if (this.local) {
@@ -596,26 +673,25 @@ export class Game {
 
   private updateRace(room: RoomView | null) {
     const route = this.route();
-    const key = route && room?.race ? `${room.race.raceId}:${route.id}` : '';
+    // Lobby: preview the chosen route so players can see where they will race. The preview has its
+    // own key: with one shared empty key the preview was torn down and rebuilt every frame (new
+    // meshes and materials, so new shaders and GPU pipelines each frame on WebGPU).
+    const preview = !route && room?.phase === 'lobby' && room.settings.mode !== 'freeroam' ? room.settings : null;
+    const key = route && room?.race ? `${room.race.raceId}:${route.id}` : preview ? `preview:${preview.routeId}:${pitsOn(preview)}` : '';
     if (key !== this.raceKey) {
       this.raceView?.dispose();
       this.raceView = null;
       this.raceKey = key;
-      if (route) { this.raceView = new RaceView(route, pitsOn(room?.race?.settings)); this.scene.add(this.raceView.root); }
-      this.effects.clear();
-    }
-    // Lobby: preview the chosen route so players can see where they will race.
-    if (!route && room && room.phase === 'lobby' && room.settings.mode !== 'freeroam') {
-      const k = `preview:${room.settings.routeId}`;
-      if (this.raceKey !== k) {
-        this.raceView?.dispose();
-        this.raceKey = k;
-        try { this.raceView = new RaceView(getRoute(room.settings.routeId), pitsOn(room.settings)); this.scene.add(this.raceView.root); this.raceView.showAll(); } catch { this.raceView = null; }
+      if (route) {
+        this.raceView = new RaceView(route, pitsOn(room?.race?.settings));
+        this.scene.add(this.raceView.root);
+        // The race furniture (arches, checkpoints, pit bay) is new: it stays hidden until compiled
+        // in the background (the intro flyover covers the wait), not built mid-frame at the start.
+        this.renderer.reveal(this.raceView.root, true);
+      } else if (preview) {
+        try { this.raceView = new RaceView(getRoute(preview.routeId), pitsOn(preview)); this.scene.add(this.raceView.root); this.raceView.showAll(); } catch { this.raceView = null; }
       }
-    } else if (!route && room?.phase === 'lobby' && room.settings.mode === 'freeroam' && this.raceView) {
-      this.raceView.dispose();
-      this.raceView = null;
-      this.raceKey = '';
+      this.effects.clear();
     }
     const h = this.hud;
     h.countdown = null;
@@ -720,10 +796,18 @@ export class Game {
     this.hud.others = others;
     this.traffic.update(dt, renderTick, camPos, this.night, TRAFFIC_DENSITY[room?.settings.traffic ?? 'off'] ?? 0);
     if (this.peds) {
-      this.peds.enabled = st.settings.cityLife && PED_COUNT[st.settings.graphics] > 0;
-      const near: THREE.Vector3[] = [];
-      for (const e of this.cars.values()) near.push(e.vis.p);
-      this.peds.update(dt, camPos, this.traffic.positions(near));
+      this.peds.enabled = st.settings.cityLife && this.renderer.preset.pedestrians > 0;
+      const cars: CrowdCar[] = [], horns: Horn[] = [];
+      for (const e of this.cars.values()) {
+        const v = e.vis;
+        const f = tmpV.set(0, 0, -1).applyQuaternion(v.q);
+        cars.push({ x: v.p.x, z: v.p.z, vx: v.v.x, vz: v.v.z, yaw: Math.atan2(f.x, f.z) });
+        const horn = e.slot === this.local?.slot ? !!this.local.lastInput.horn : !!(e.flags & CAR_HORN);
+        if (horn) horns.push({ x: v.p.x, z: v.p.z });
+      }
+      this.traffic.crowdCars(cars);
+      this.peds.setCount(Math.round(this.renderer.preset.pedestrians * this.renderer.crowdScale));
+      this.peds.update(dt, this.camera, cars, horns, this.time);
     }
     this.updateHudCar(st.slot);
     this.updateAudio(dt);
@@ -743,7 +827,7 @@ export class Game {
       const ground = wp.clone();
       ground.y = wp.y - e.view.spec.wheelRadius;
       const offroad = surf === Surface.Dirt || surf === Surface.Sand || surf === Surface.Grass;
-      this.effects.skids.add(e.slot * 4 + i, ground, right, speed > 2 ? slip : 0, surf);
+      this.effects.skids.add(e.slot * 4 + i, ground, right, speed > 2 ? slip : 0, surf, this.sky.state.wet);
       const dust = offroad && speed > 8 ? 0.5 : 0;
       this.effects.tyre(ground, v.v, Math.max(slip, dust), surf, rate * (isLocal ? 1 : 0.5));
       // Rooster tails of spray off the rear tyres on a wet road.
@@ -832,6 +916,21 @@ export class Game {
 
   /** Development only: fixed orbit around the followed car (used by scripts/shots.ts for comparable screenshots). */
   debugCam: { yaw: number; pitch: number; dist: number; fov: number } | null = null;
+
+  private updatePerf(info: ReturnType<Renderer['info']>) {
+    const p = this.metrics.perf, r = this.renderer, f = r.frames.summary(), g = r.governor;
+    const mb = (b: number) => Math.round((b / 1048576) * 10) / 10;
+    p.backend = r.activeBackend === 'webgpu' ? 'WebGPU' : 'WebGL 2';
+    p.p50 = round1(f.p50); p.p95 = round1(f.p95); p.p99 = round1(f.p99);
+    p.gpuMs = r.gpuTime < 0 ? -1 : round1(r.gpuTime);
+    p.textures = info.textures; p.textureMB = mb(info.textureBytes); p.bufferMB = mb(info.bufferBytes);
+    p.programs = info.programs; p.computeCalls = info.computeCalls;
+    p.particles = this.effects.activeParticles();
+    const ps = this.peds?.stats;
+    p.peds = { agents: ps?.agents ?? 0, visible: ps?.visible ?? 0, near: ps?.near ?? 0, thinks: ps?.thinks ?? 0 };
+    p.traffic = this.traffic.count;
+    p.governor = { ...g.state, changes: g.changes, on: g.enabled };
+  }
 
   private updateCamera(dt: number) {
     const st = getState();
@@ -955,3 +1054,5 @@ export const game = new Game();
 
 // Debug handle for the browser console in development builds only.
 if (import.meta.env.DEV) (window as unknown as { revline: unknown }).revline = { game, getWorld, getState, audio };
+
+function round1(v: number) { return Math.round(v * 10) / 10; }

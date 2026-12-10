@@ -2,13 +2,14 @@
 
 | Suite | Command | What it covers | Time |
 | --- | --- | --- | --- |
-| Unit | `npm test` (`tests/unit`) | physics, garage economy, protocol codecs, security helpers, checkpoints, ranking, routes, bots | about 2 s |
+| Unit | `npm test` (`tests/unit`) | physics, garage economy, protocol codecs, security helpers, checkpoints, ranking, routes, bots, pedestrians, graphics presets and the adaptive governor | about 4 s |
 | Integration | `npm test` (`tests/integration`) | real server and **20 real WebSocket clients** through the whole room and race lifecycle | about 50 s |
-| End-to-end and visual | `npm run test:e2e` | two Chromium players through menu, join link, garage, ready, race and end race, with screenshot analysis | about 2.5 min |
+| End-to-end and visual | `npm run test:e2e` | two Chromium players through menu, join link, garage, ready, race and end race, with screenshot analysis | about 4.5 min |
 | Load | `npm run loadtest` | 20 bots, latency and jitter, mid-race disconnects, full race, measurements | about 2 min |
 | Types | `npm run typecheck` | the whole repository under `strict` TypeScript | about 5 s |
-| Frame rate | `npx tsx scripts/perf.ts` (dev server running) | every graphics preset in three scenes, measured per frame | about 4 min |
-| Screenshots | `npm run shots -- --label <name>` (dev server running) | 18 fixed views for before/after review, with draw calls and triangles | about 5 min |
+| Frame rate | `npx tsx scripts/perf.ts --backend webgpu\|webgl` (dev server running) | every graphics preset in three scenes at 1920 × 1080, measured per frame: fps, 1% low, p50/p95/p99, CPU and GPU time | about 5 min |
+| Screenshots | `npm run shots -- --label <name> --backend webgpu\|webgl` (dev server running) | 26 fixed views (city, weather, cars, pedestrians) for before/after review, with frame and GPU times, draw calls, triangles and pedestrians | about 10 min |
+| Renderer probes | `npx tsx scripts/probe.ts`, `scripts/cpuprofile.ts` (dev server running) | run JavaScript in a live game page and print results, or record a CPU profile; `--software` renders in SwiftShader like the e2e test | — |
 | Audio graph | `npx tsx scripts/audio-check.ts` (dev server running) | builds every engine type and environment sound in a real page, reports levels and runtime errors | about 30 s |
 
 Before the first e2e run, install the browser once with `npx playwright install chromium`.
@@ -39,6 +40,21 @@ Before the first e2e run, install the browser once with `npx playwright install 
   - The world is deterministic.
   - **No route has a step or cliff** (largest grade under 20%).
   - A bot completes Downtown, Drag and Coastline from the grid.
+- **Pedestrians** (`crowd.test.ts`), on the real city:
+  - Crossing signals agree with the city's traffic lights at every moment of the cycle.
+  - The navigation graph covers the city: lanes on both sides of roads, corner and crossing links.
+  - No pavement lane runs on another road's carriageway or through a junction box.
+  - A crowd of 60 fills in; over a simulated minute nobody walks backwards (under 0.2% of
+    steps) and nobody within 40 m of the camera jumps (over 6 m/s).
+  - Walk, jog and run clips play at 0.6–1.6× their natural speed, so feet do not slide.
+  - A car at 22 m/s knocks someone down, and they get up and walk on.
+  - A car at 6 m/s is dodged: the person flees without falling.
+- **Graphics** (`quality.test.ts`):
+  - Each preset costs at least as much as the one below; player options override the preset.
+  - The adaptive governor leaves a machine on target alone, steps down render scale, then crowd,
+    then effects, ignores a lone stall but reacts to a machine that is always slow (software
+    rendering), settles on a load just over the edge without oscillating, and climbs back when
+    the load goes away.
 - **Protocol and security** (`protocol.test.ts`):
   - Input and snapshot binary formats round-trip.
   - Malformed or oversized packets are rejected.
@@ -88,6 +104,13 @@ preset:
    screenshot is checked again.
 6. The host ends the race from the pause menu, and both players return to the lobby.
 7. Neither page logs a console error (GPU driver warnings excepted).
+
+Software rendering: the e2e test runs both players in SwiftShader. After the WebGPU upgrade it
+first failed (the host car reached 12 km/h, not 20): frames took 440–550 ms against 315 ms
+before, so the client could not send 60 inputs a second and the server held the car. The cause
+was the adaptive governor, which treated every frame over 250 ms as a one-off stall and never
+acted. It now counts long frames that come in a row, settles at render scale 0.6 and crowd 0.4
+in software (312 ms a frame, the same as before), and the test passes.
 8. An invalid invite shows a friendly "does not exist" message.
 
 Screenshots (`01-menu.png` … `05-race-guest.png`) are saved in `test-results/` for manual review.

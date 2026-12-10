@@ -1,22 +1,49 @@
 import { useState } from 'react';
 import { getState, setState, useStore } from '../state/store';
-import { ACTION_LABELS, DEFAULT_BINDINGS, type BindAction, type CameraMode, type GraphicsPreset } from '../state/settings';
+import { ACTION_LABELS, DEFAULT_BINDINGS, type BindAction, type CameraMode, type GraphicsPreset, type GraphicsOptions, type BackendPref } from '../state/settings';
+import { PRESET_ORDER } from '../game/rendering/quality';
 import { CAMERA_ORDER, CAMERA_LABEL } from '../game/cameras/cameraRig';
 import { game } from '../game/Game';
 import { keyLabel } from './format';
 
 type Tab = 'graphics' | 'audio' | 'controls' | 'camera';
 const PRESET_INFO: Record<GraphicsPreset, string> = {
-  low: 'No shadows or post-processing, shorter view distance. For phones and older laptops.',
-  medium: 'Shadows, bloom and anti-aliasing. A good default for most laptops.',
-  high: 'Ambient occlusion, speed blur, sharper shadows, longer view distance.',
-  ultra: 'Full resolution, largest shadow maps, maximum detail and view distance.',
+  low: 'No shadows, FXAA, light crowds. Holds 30+ fps on integrated and older GPUs.',
+  medium: 'Shadows, bloom, SMAA, speed blur and denser crowds. Aims for 60 fps on modern laptops.',
+  high: 'Cascaded shadows, ambient occlusion, TAA, motion blur, light shafts. 60 fps on fast iGPUs and dedicated GPUs.',
+  ultra: 'Screen-space reflections, 4K shadow maps, larger crowds, longest view distance. Dedicated GPUs.',
+  cinematic: 'Full-resolution reflections and AO, depth of field, maximum crowds. For screenshots and replays.',
 };
+
+type Opt<K extends keyof GraphicsOptions> = { key: K; label: string; values: [GraphicsOptions[K], string][] };
+const LEVELS: [GraphicsOptions['shadows'], string][] = [[undefined, 'Preset'], ['off', 'Off'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['ultra', 'Ultra']];
+const ADVANCED: Opt<keyof GraphicsOptions>[] = [
+  { key: 'renderScale', label: 'Resolution scale', values: [[undefined, 'Preset'], [0.67, '67%'], [0.85, '85%'], [1, '100%'], [1.5, '150%'], [2, '200%']] },
+  { key: 'textures', label: 'Textures', values: [[undefined, 'Preset'], ['low', 'Low'], ['high', 'High']] },
+  { key: 'shadows', label: 'Shadows', values: LEVELS },
+  { key: 'reflections', label: 'Reflections (SSR)', values: [[undefined, 'Preset'], ['off', 'Off'], ['high', 'Half-res'], ['ultra', 'Full-res']] },
+  { key: 'aa', label: 'Anti-aliasing', values: [[undefined, 'Preset'], ['off', 'Off'], ['fxaa', 'FXAA'], ['smaa', 'SMAA'], ['taa', 'TAA']] },
+  { key: 'ao', label: 'Ambient occlusion', values: [[undefined, 'Preset'], ['off', 'Off'], ['medium', 'Half-res'], ['high', '2/3-res'], ['ultra', 'Full-res']] },
+  { key: 'motionBlur', label: 'Motion blur', values: [[undefined, 'Preset'], ['off', 'Off'], ['speed', 'Speed'], ['velocity', 'Per-object']] },
+  { key: 'volumetric', label: 'Volumetric light', values: [[undefined, 'Preset'], [false, 'Off'], [true, 'On']] },
+  { key: 'dof', label: 'Depth of field', values: [[undefined, 'Preset'], [false, 'Off'], [true, 'On']] },
+  { key: 'weather', label: 'Weather effects', values: [[undefined, 'Preset'], ['low', 'Low'], ['high', 'High']] },
+  { key: 'vegetation', label: 'Vegetation density', values: [[undefined, 'Preset'], [0.6, 'Low'], [1, 'Normal'], [1.4, 'High']] },
+  { key: 'pedestrians', label: 'Pedestrian density', values: [[undefined, 'Preset'], [0, 'Off'], [0.3, 'Low'], [0.6, 'Medium'], [1, 'High'], [1.5, 'Very high']] },
+  { key: 'characters', label: 'Character quality', values: [[undefined, 'Preset'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High']] },
+  { key: 'viewDistance', label: 'View distance', values: [[undefined, 'Preset'], [0.6, 'Short'], [1, 'Normal'], [1.4, 'Far']] },
+] as Opt<keyof GraphicsOptions>[];
 
 export function SettingsModal() {
   const s = useStore((st) => st.settings);
   const [tab, setTab] = useState<Tab>('graphics');
   const [waiting, setWaiting] = useState<BindAction | null>(null);
+  const [advanced, setAdvanced] = useState(false);
+  const setOpt = (k: keyof GraphicsOptions, v: unknown) => {
+    const o = { ...s.graphicsOptions } as Record<string, unknown>;
+    if (v === undefined) delete o[k]; else o[k] = v;
+    put({ graphicsOptions: o as GraphicsOptions });
+  };
   const put = (patch: Partial<typeof s>) => setState({ settings: { ...s, ...patch } });
 
   const rebind = (a: BindAction) => {
@@ -47,8 +74,8 @@ export function SettingsModal() {
           {tab === 'graphics' && (
             <>
               <div className="preset-grid">
-                {(['low', 'medium', 'high', 'ultra'] as GraphicsPreset[]).map((p) => (
-                  <button key={p} className={`preset ${s.graphics === p ? 'on' : ''}`} onClick={() => put({ graphics: p })} data-testid={`preset-${p}`}>
+                {PRESET_ORDER.map((p) => (
+                  <button key={p} className={`preset ${s.graphics === p ? 'on' : ''}`} onClick={() => put({ graphics: p, graphicsChosen: true })} data-testid={`preset-${p}`}>
                     <b>{p[0].toUpperCase() + p.slice(1)}</b><small>{PRESET_INFO[p]}</small>
                   </button>
                 ))}
@@ -56,6 +83,33 @@ export function SettingsModal() {
               <label className="toggle"><input type="checkbox" checked={s.cityLife} onChange={(e) => put({ cityLife: e.target.checked })} data-testid="city-life" /> City life (pedestrians on the pavements)</label>
               <label className="toggle"><input type="checkbox" checked={s.dynamicResolution} onChange={(e) => put({ dynamicResolution: e.target.checked })} data-testid="dynamic-res" /> Dynamic resolution (lower the render scale to hold 60 fps)</label>
               <label className="toggle"><input type="checkbox" checked={s.showFps} onChange={(e) => put({ showFps: e.target.checked })} /> Show performance overlay (F3)</label>
+              <div className="seg-row">
+                <span>Frame-rate limit</span>
+                <div className="seg">
+                  {[[0, 'Display'], [30, '30'], [60, '60'], [120, '120']].map(([v, l]) => <button key={v} className={s.fpsLimit === v ? 'on' : ''} onClick={() => put({ fpsLimit: v as number })} data-testid={`fps-${v}`}>{l}</button>)}
+                </div>
+              </div>
+              <div className="seg-row">
+                <span>Renderer</span>
+                <div className="seg">
+                  {([['auto', 'Auto'], ['webgpu', 'WebGPU'], ['webgl', 'WebGL 2']] as [BackendPref, string][]).map(([v, l]) => <button key={v} className={s.backend === v ? 'on' : ''} onClick={() => put({ backend: v })} data-testid={`backend-${v}`}>{l}</button>)}
+                </div>
+              </div>
+              {s.backend !== (game.renderer?.activeBackend === 'webgpu' ? 'webgpu' : 'webgl') && s.backend !== 'auto' && <p className="hint">The renderer changes when the page reloads. Now running: {game.renderer?.activeBackend === 'webgpu' ? 'WebGPU' : 'WebGL 2'}.</p>}
+              <button className="btn ghost" onClick={() => setAdvanced(!advanced)} data-testid="advanced-graphics">{advanced ? 'Hide advanced options' : 'Advanced options'}</button>
+              {advanced && (
+                <div className="advanced">
+                  {ADVANCED.map((o) => (
+                    <label key={o.key} className="slider">
+                      <span>{o.label}</span>
+                      <select value={String(o.values.findIndex(([v]) => v === s.graphicsOptions[o.key]))} onChange={(e) => setOpt(o.key, o.values[Number(e.target.value)][0])} data-testid={`opt-${o.key}`}>
+                        {o.values.map(([, l], i) => <option key={l} value={i}>{l}</option>)}
+                      </select>
+                    </label>
+                  ))}
+                  <button className="btn ghost" onClick={() => put({ graphicsOptions: {} })}>Reset to preset</button>
+                </div>
+              )}
             </>
           )}
           {tab === 'audio' && (

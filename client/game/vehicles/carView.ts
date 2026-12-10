@@ -47,6 +47,8 @@ export class CarView {
   private hasPrev = false;
   readonly nameTag: THREE.Sprite;
   private headSpots: THREE.SpotLight[] = [];
+  /** Each headlight spot's position and aim in the car's frame (the spots themselves stay put in the scene graph). */
+  private spotLocal: { pos: THREE.Vector3; aim: THREE.Vector3 }[] = [];
   readonly wheelWorld = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
   readonly exhaustWorld: THREE.Vector3[] = [];
 
@@ -63,12 +65,13 @@ export class CarView {
     this.nameTag.position.set(0, def.height + 0.6, 0);
     this.nameTag.visible = !opts.isLocal;
     this.root.add(this.nameTag);
+    // Headlight beams come from the shared set (see headlightPool), placed like the model's lamps.
+    this.model.group.updateMatrix();
     for (let i = 0; i < (opts.spotLights ?? 0) && i < this.model.headlightPos.length; i++) {
-      const s = new THREE.SpotLight(0xfff1dc, 0, 110, 0.5, 0.8, 1.0);
-      s.position.copy(this.model.headlightPos[i]);
-      s.target.position.copy(this.model.headlightPos[i]).add(new THREE.Vector3(0, -1.1, -20));
-      this.model.group.add(s, s.target);
-      this.headSpots.push(s);
+      const pos = this.model.headlightPos[i].clone().applyMatrix4(this.model.group.matrix);
+      const aim = this.model.headlightPos[i].clone().add(new THREE.Vector3(0, -1.1, -20)).applyMatrix4(this.model.group.matrix);
+      this.headSpots.push(borrowSpot());
+      this.spotLocal.push({ pos, aim });
     }
     for (let i = 0; i < this.model.exhausts.length; i++) this.exhaustWorld.push(new THREE.Vector3());
   }
@@ -77,10 +80,21 @@ export class CarView {
   update(s: CarVisualState, dt: number, camDist: number, night: number) {
     this.root.position.copy(s.p);
     this.root.quaternion.copy(s.q);
+    // The headlight spots follow the car without being parented to it (see headlightPool).
+    for (let i = 0; i < this.headSpots.length; i++) {
+      const spot = this.headSpots[i], l = this.spotLocal[i];
+      spot.position.copy(l.pos).applyQuaternion(s.q).add(s.p);
+      spot.target.position.copy(l.aim).applyQuaternion(s.q).add(s.p);
+    }
     const far = camDist > 160;
     this.model.group.visible = !far;
     this.lod.visible = far;
     this.nameTag.visible = this.nameTag.visible && camDist < 400;
+    // The tag has a fixed size in the world (3.2 m wide), so on a car right beside the camera it
+    // would cover a third of the screen: it fades out from 16 m to 9 m. Opacity, not visibility,
+    // which the game sets each frame from the camera mode.
+    const tag = this.nameTag.material as THREE.SpriteMaterial;
+    tag.opacity = Math.min(1, Math.max(0, (camDist - TAG_HIDE) / (TAG_FADE - TAG_HIDE)));
     if (s.ghost !== this.ghostApplied) this.setGhost(s.ghost);
     if (far) return;
     const world = getWorld();
@@ -167,6 +181,9 @@ export class CarView {
   }
 
   dispose() {
+    for (const spot of this.headSpots) returnSpot(spot);
+    this.headSpots = [];
+    this.spotLocal = [];
     this.model.dispose();
     for (const g of this.ghostMats.values()) g.dispose();
     (this.lod.material as THREE.Material).dispose();
@@ -174,6 +191,47 @@ export class CarView {
     (this.nameTag.material as THREE.Material).dispose();
   }
 }
+
+// ------------------------------------------------------------------ headlight pool
+// three.js's node renderer builds every lit material's shader for the exact set of lights in the
+// scene (each light's id is part of the shader's key). A headlight spot made with the car and
+// removed with it therefore rebuilt every lit shader in the city whenever your car was made: at
+// the start of each race, and when the car changed or its detailed body arrived (a freeze of about
+// half a second, 50+ pipelines). The spots are made once instead, kept in the scene while no car
+// uses them (dark), and lent to your car while it exists. They are never moved in the scene graph,
+// only placed: the key hashes the lights in scene order, so re-parenting one to the car rebuilt
+// the shader nodes of everything lit (~0.3 s at the start of each race).
+const spare: THREE.SpotLight[] = [];
+let home: THREE.Object3D | null = null;
+
+function makeSpot() {
+  const s = new THREE.SpotLight(0xfff1dc, 0, 110, 0.5, 0.8, 1.0);
+  return s;
+}
+
+/** Makes `count` headlight spots and parks them in `scene` (call once, before the first car). */
+export function headlightPool(scene: THREE.Object3D, count: number) {
+  home = scene;
+  while (spare.length < count) { const s = makeSpot(); spare.push(s); scene.add(s, s.target); }
+}
+
+function borrowSpot() {
+  const s = spare.pop();
+  if (s) return s;
+  // More spots than the pool was made for: a new light (and a rebuild of the lit shaders).
+  const extra = makeSpot();
+  home?.add(extra, extra.target);
+  return extra;
+}
+
+function returnSpot(s: THREE.SpotLight) {
+  s.intensity = 0;
+  if (!home || s.parent !== home) { s.removeFromParent(); s.target.removeFromParent(); return; }
+  spare.push(s);
+}
+
+/** Camera distances (m) below which another car's name tag is hidden, and above which it is fully shown. */
+const TAG_HIDE = 9, TAG_FADE = 16;
 
 export function makeNameTag(name: string, color: string) {
   const c = document.createElement('canvas');

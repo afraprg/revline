@@ -21,7 +21,7 @@ missing, the procedural version it replaced is drawn instead.
 | Streetlights, traffic lights, trees, benches, barriers, signs, billboards | Procedural geometry, instanced | `cityView.ts`, `instancing.ts` |
 | 12 cars | Hand-built CC BY 4.0 models of original designs (below), with their own wheels, and the game's own paint, plate text and lamp switching; credited in game under About. Physics uses separate simple shapes, so visuals never change handling | `client/assets/vehicles/`, `scripts/assets/scene-vehicle.mjs`, `assetCar.ts` |
 | Traffic cars | The same car models in muted factory colours, simulated on the server | `server/simulation/traffic.ts`, `trafficView.ts` |
-| Pedestrians | Procedural low-poly figures with a walking shader, one instanced draw | `client/game/world/pedestrians.ts` |
+| Pedestrians | Ten rigged human characters assembled from CC0 MakeHuman assets, animated with the CC0 Quaternius Universal Animation Library (below); GPU-skinned crowds | `client/assets/characters/`, `scripts/assets/characters.mjs`, `animations.mjs`, `client/game/world/crowd/` |
 | Sky and image-based lighting | CC0 HDR panoramas per time of day (below), white-balanced on load, plus the Three.js `Sky` shader | `sky.ts`, `environment.ts` |
 | Garage workshop | Procedural room and lift, CC0 workshop equipment and the `autoshop_01` HDRI for reflections | `garagePreview.ts` |
 | Licence plates, race numbers, liveries, sign art | Canvas text and shapes | `textures.ts` |
@@ -124,6 +124,56 @@ only the processed files ship.
 | Garage: boxes | cardboard_box_01 | Rahul Chaudhary |
 | Garage: drums | barrel_03 | Serhii Khromov |
 
+**CC0 1.0: pedestrians.** No attribution is required; credited anyway.
+
+| Use | Asset | Author | Source |
+| --- | --- | --- | --- |
+| Body: base mesh, shape targets, skeleton (`game_engine` rig, 53 bones) and skin weights | MPFB 2 data, v2.0.18 (`src/mpfb/data/`) | MakeHuman team | <https://github.com/makehumancommunity/mpfb2> (`LICENSE.ASSETS.md`: the base mesh, targets, rigs and clothes are CC0) |
+| Skins, eyes, eyebrows, eyelashes, hair, clothes, shoes | MakeHuman system assets | MakeHuman team (`makehuman_system`) | <http://files.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip> (each asset is marked CC0 in the pack's `makehuman_system_assets.json`) |
+| Animation: 18 clips (idle, talking, phone, waiting, head shake, nod, button press, walk, formal walk, carrying walk, jog, sprint, flinch, knock-back stumble, fall, get up, sitting) | Universal Animation Library and Universal Animation Library 2, Standard, Unreal-Godot GLB | Quaternius | <https://quaternius.itch.io/universal-animation-library>, `…/universal-animation-library-2` (`License.txt`: CC0 1.0) |
+
+Only the CC0 data is used. MPFB's own program code (GPLv3) is neither run nor shipped:
+`scripts/assets/characters.mjs` is this project's own reader for the MakeHuman file formats.
+
+How the characters are made (`npm run assets:characters`, about 10 s for all ten):
+
+1. **Body.** The base mesh is shaped with MakeHuman's macro targets (gender, age, muscle, weight,
+   height, proportions, and an African, Asian or Caucasian mix), weighted the way MakeHuman
+   weights them. The helper geometry is dropped.
+2. **Outfit.** Hair, eyes, brows, lashes, clothes and shoes are fitted to the shaped body through
+   their `.mhclo` vertex references. Body vertices the outfit hides are deleted: the outfit's own
+   delete list, plus vertices enclosed by a garment (ankles inside trouser legs), which otherwise
+   poke through in motion.
+3. **One material.** All textures (albedo with ambient occlusion baked in at half strength, and
+   normal maps) are packed into one 2048 px atlas per character (1024 px for normals). Vertex
+   colours carry masks: roughness, skin, cloth (tops and bottoms apart, found by connected garment
+   pieces) and hair, so the game can recolour clothes and hair per person.
+4. **Rig.** Joints come from the rig's joint cubes on the shaped body; up to four bone weights a
+   vertex.
+5. **Size and detail.** Scaled to a stature of 1.55–1.84 m (feet on the ground), and simplified
+   with meshoptimizer into three levels: 26k–38k, 9k–13k and 2.5k–3.8k triangles.
+6. **Files.** GLB with meshopt compression, WebP atlases: 0.7–1.0 MB a character, 8.9 MB for the
+   ten plus 0.7 MB of animation.
+
+The cast (`CAST` in the script): ten adults, five women and five men, aged about 22 to 72, of
+African, Asian and Caucasian builds, with nine hair styles and nine outfits (casual, sports,
+work and suits). In game each person also gets their own clothing and hair colours.
+
+`npm run assets:animations` copies the 18 clips out of the two libraries (the libraries' in-place
+"Standard" versions: rotations for every bone, resampled, meshopt-quantised) into `client/assets/characters/anims.glb`.
+The game retargets them to each character at load time (`client/game/world/crowd/retarget.ts`).
+
+To rebuild from scratch:
+
+```bash
+git clone --depth 1 --branch v2.0.18 https://github.com/makehumancommunity/mpfb2.git .cache/assets/src/makehuman/mpfb2
+curl -L -o .cache/assets/src/makehuman/system_assets_cc0.zip http://files.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip
+unzip -q .cache/assets/src/makehuman/system_assets_cc0.zip -d .cache/assets/src/makehuman/sys
+# Quaternius: download "Universal Animation Library" and "... 2" (Standard) from itch.io
+# (free, name your own price) and unzip them into .cache/assets/src/quaternius/ual1 and ual2.
+npm run assets:animations && npm run assets:characters
+```
+
 Processing (scripts in `scripts/assets/`): models are flattened, welded, simplified to a triangle
 budget, recentred on their footprint, textures re-encoded as WebP (512–1024 px) and geometry
 meshopt-compressed; surfaces are packed into an albedo and a detail map (normal + roughness).
@@ -132,7 +182,7 @@ meshopt-compressed; surfaces are packed into an albedo and a detail map (normal 
 
 | Package | License | Used for |
 | --- | --- | --- |
-| three (+ examples: EffectComposer, GTAO, UnrealBloom, SMAA, OutputPass, Sky, OrbitControls, Reflector, BufferGeometryUtils, GLTFLoader, HDRLoader, meshopt decoder) | MIT | rendering, model and HDRI loading |
+| three, `three/webgpu` and `three/tsl` (WebGPU renderer with its WebGL 2 fallback, node materials, compute) + examples: CSMShadowNode, the TSL post-processing nodes (GTAO, SSR, TRAA, motion blur, depth of field, bloom, SMAA, FXAA), SkyMesh, SkeletonUtils, BufferGeometryUtils, GLTFLoader, HDRLoader, meshopt decoder | MIT | rendering, model and HDRI loading |
 | react, react-dom | MIT | UI |
 | ws | MIT | WebSocket server |
 | Dev only: vite, @vitejs/plugin-react, esbuild, typescript, tsx, vitest, @playwright/test | MIT / Apache-2.0 | build and tests |

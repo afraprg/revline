@@ -6,6 +6,10 @@
 // camera. Everything is instanced: one draw per kit part and material, per quarter of the district.
 
 import * as THREE from 'three';
+import { MeshStandardNodeMaterial } from 'three/webgpu';
+import { texture, vec4, vec3, uniform, luminance, hash as tslHash, instanceIndex, step, mix, fract } from 'three/tsl';
+import { toNodeStandard } from '../rendering/materials';
+import type { N } from '../rendering/tsl';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import type { Building, World } from '../../../shared/maps/world';
@@ -66,40 +70,30 @@ export async function loadDistrict(w: World, root: THREE.Group, chunks: Chunk[],
 
   // Plaster takes a per-building tint through the instance colour; glass is dark, reflective and
   // lights up per window at night; joinery keeps the kit's own PBR set.
-  const uNight = { value: 0 };
+  const uNight = uniform(0) as N;
   const mats: Record<string, THREE.Material> = {};
   // The kit's plaster and stone trim are terracotta: keep their texture (grain, stains, ageing)
   // but not their hue, so each building can take its own colour.
   const neutral = (src: THREE.MeshStandardMaterial, albedo: number, tint?: number) => {
-    const m = src.clone();
+    const m = toNodeStandard(src);
     m.color.set(tint ?? 0xffffff);
     m.metalness = 0;
-    m.onBeforeCompile = (sh) => {
-      sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', `
-        vec4 sampledDiffuseColor = texture2D(map, vMapUv);
-        float lum = dot(sampledDiffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722));
-        diffuseColor.rgb *= vec3(lum / 0.17) * ${albedo.toFixed(3)};`);
-    };
-    m.customProgramCacheKey = () => `kit-neutral-${albedo}`;
+    const tex = texture(src.map!);
+    m.colorNode = vec4(uniform(m.color).mul(luminance(tex.rgb).div(0.17).mul(albedo)), 1);
     return m;
   };
   const plaster = neutral(srcMats.get('plaster')!, 0.82);
   mats.trim_01 = neutral(srcMats.get('trim_01')!, 0.7, 0xc9c0b0);
   const joinery = srcMats.get('objects')!;
   joinery.metalness = 0;
-  const glass = new THREE.MeshStandardMaterial({ color: 0x20272c, roughness: 0.06, metalness: 0.1, envMapIntensity: 1.25 });
-  glass.onBeforeCompile = (sh) => {
-    sh.uniforms.uNight = uNight;
-    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying float vLit;')
-      .replace('#include <begin_vertex>', `#include <begin_vertex>
-        vec3 ip = instanceMatrix[3].xyz;
-        vLit = fract(sin(dot(ip.xz + ip.y * 3.1, vec2(12.9898, 78.233))) * 43758.5453);`);
-    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform float uNight; varying float vLit;')
-      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-        float on = step(vLit, 0.08 + uNight * 0.34);
-        vec3 warm = mix(vec3(1.0, 0.72, 0.42), vec3(0.85, 0.9, 1.0), step(0.8, fract(vLit * 7.0)));
-        totalEmissiveRadiance += on * warm * (0.25 + 0.75 * fract(vLit * 13.0)) * (0.15 + uNight * 0.85) * 0.9;`);
-  };
+  const glass = new MeshStandardNodeMaterial({ color: 0x20272c, roughness: 0.06, metalness: 0.1, envMapIntensity: 1.25 });
+  {
+    // Some windows are lit, more of them at night; each pane keeps its own lamp colour.
+    const lit = tslHash(instanceIndex).toVarying() as N;
+    const on = step(lit, uNight.mul(0.34).add(0.08));
+    const warm = mix(vec3(1, 0.72, 0.42), vec3(0.85, 0.9, 1), step(0.8, fract(lit.mul(7))));
+    glass.emissiveNode = warm.mul(on).mul(fract(lit.mul(13)).mul(0.75).add(0.25)).mul(uNight.mul(0.85).add(0.15)).mul(0.9);
+  }
   night.push({ set value(n: number) { uNight.value = n; }, get value() { return uNight.value; } });
   mats.plaster = plaster;
   mats.glass = glass;

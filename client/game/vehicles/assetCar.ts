@@ -6,6 +6,9 @@
 // the game (CarView, the garage, cameras) does not need to know which kind it got.
 
 import * as THREE from 'three';
+import { materialColor, vec4, vec3, mix, smoothstep, dot } from 'three/tsl';
+import { bodyMaterial, bodyUniforms, glassMaterial, type BodyUniforms } from './paint';
+import { toNodeStandard, SHADOW_LAYER } from '../rendering/materials';
 import { DecalGeometry } from 'three/examples/jsm/geometries/DecalGeometry.js';
 import type { VehicleDef } from '../../../shared/vehicle-catalog/vehicles';
 import type { Cosmetics } from '../../../shared/upgrade-catalog/garage';
@@ -16,14 +19,6 @@ import { plateTexture, decalTexture } from '../rendering/textures';
 import { contactShadowTexture } from './carTextures';
 import { box, rbox, shared, TINT, wheelGeometry, isWheelGeo, fittedRim, fittedWall, offroadTyre, mirroredTyre, rimPaint, type CarMaterials, type CarModel, type WheelRig } from './carModel';
 import { vehicleAsset, type VehicleAsset, type SourceWheel, type WheelFit } from './vehicleAssets';
-
-const FINISH: Record<string, { roughness: number; metalness: number; clearcoat: number; ccr: number; iridescence?: number }> = {
-  gloss: { roughness: 0.42, metalness: 0.0, clearcoat: 1, ccr: 0.03 },
-  metallic: { roughness: 0.32, metalness: 0.55, clearcoat: 1, ccr: 0.045 },
-  matte: { roughness: 0.72, metalness: 0.05, clearcoat: 0, ccr: 0.5 },
-  pearl: { roughness: 0.3, metalness: 0.3, clearcoat: 1, ccr: 0.04, iridescence: 0.7 },
-  chrome: { roughness: 0.06, metalness: 1, clearcoat: 0.3, ccr: 0.05 },
-};
 
 const NO_MASK = new THREE.DataTexture(new Uint8Array(4), 1, 1);
 NO_MASK.needsUpdate = true;
@@ -36,126 +31,6 @@ function assetGeometry(asset: VehicleAsset) {
   const wheelParts = w ? [w.front, w.rear].flatMap((x) => [x.tyre, x.face, x.hub, x.barrel, x.rest, x.far, x.bareFar, x.rimFar, x.fixed].filter((g): g is THREE.Group => !!g)) : [];
   for (const lvl of [...(asset.scene?.lods ?? []), ...(asset.scene?.steering ? [asset.scene.steering] : []), ...wheelParts]) for (const m of lvl.children as THREE.Mesh[]) set.add(m.geometry);
   return set;
-}
-
-/** Uniforms one car's body levels share. */
-interface BodyUniforms {
-  uMask: { value: THREE.Texture };
-  uLamps: { value: THREE.Vector4 }; // head, tail, indicator, reverse
-  uSec: { value: THREE.Color };
-  uMode: { value: number };
-  uDims: { value: THREE.Vector4 };
-  uLampBox: { value: THREE.Vector4 }; // drawn lamps: |x| in, out, y bottom, top (all 0: none)
-  uLampZ: { value: THREE.Vector2 };
-}
-
-/**
- * The body material: the base texture's alpha says where the paint is. Paint takes the player's
- * colour and finish over the texture's neutral shading; everything else (trim, grilles, lamps,
- * chrome) keeps the texture colour with its own roughness. Back faces render as the dark inside of
- * the shell, so wheel wells and the cabin seen through the glass read as solid.
- */
-function bodyMaterial(asset: VehicleAsset, c: Cosmetics, u: BodyUniforms, mode: 'texture' | 'vertex' | 'solid') {
-  const vertex = mode === 'vertex', solid = mode === 'solid';
-  const f = FINISH[c.finish] ?? FINISH.gloss;
-  const m = new THREE.MeshPhysicalMaterial({
-    color: c.primary, roughness: f.roughness, metalness: f.metalness, clearcoat: f.clearcoat, clearcoatRoughness: f.ccr,
-    side: THREE.DoubleSide, map: mode === 'texture' ? asset.base : null, vertexColors: vertex,
-  });
-  if (f.iridescence) { m.iridescence = f.iridescence; m.iridescenceIOR = 1.7; m.iridescenceThicknessRange = [180, 520]; }
-  m.userData.baseRoughness = m.roughness;
-  m.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, u);
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', `#include <common>\nvarying vec3 vObj; varying vec3 vFrontN;${vertex ? '\nattribute vec4 _mask;\nvarying vec3 vMaskV;' : ''}`)
-      .replace('#include <begin_vertex>', `#include <begin_vertex>\nvObj = position; vFrontN = normalize(normalMatrix * vec3(0.0, 0.0, -1.0));${vertex ? '\nvMaskV = _mask.rgb;' : ''}`);
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', `#include <common>
-        varying vec3 vObj; uniform sampler2D uMask; uniform vec4 uLamps; uniform vec3 uSec; uniform int uMode; uniform vec4 uDims; uniform vec4 uLampBox; uniform vec2 uLampZ; varying vec3 vFrontN;
-        ${vertex ? 'varying vec3 vMaskV;' : ''}
-        float paintK; float chromeK; float lampK; float reflK; float drawnK; vec3 maskK;`)
-      .replace('#include <map_fragment>', solid ? 'vec4 baseT = vec4(0.86, 0.86, 0.86, 1.0);' : vertex ? '' : 'vec4 baseT = texture2D(map, vMapUv);')
-      .replace('#include <color_fragment>', `
-        ${vertex ? 'vec4 baseT = vColor;' : ''}
-        maskK = ${solid ? 'vec3(0.0)' : vertex ? 'vMaskV' : 'texture2D(uMask, vMapUv).rgb'};
-        // Drawn lamps (the source's were a blur, and the texture is too coarse to hold a sharp one):
-        // a reflector behind horizontal lens flutes, with an amber indicator outboard, drawn here in
-        // body space so the edges stay sharp at any distance. The texture holds the dark housing.
-        drawnK = 0.0;
-        if (uLampBox.y > 0.0) {
-          float ax = abs(vObj.x);
-          vec2 lo = uLampBox.xz, hi = uLampBox.yw, c = (lo + hi) * 0.5, hb = (hi - lo) * 0.5 + 0.005;
-          vec2 q = abs(vec2(ax, vObj.y) - c) - hb + 0.01;
-          float sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.01;
-          float aa = max(fwidth(sd), 1e-4);
-          drawnK = (1.0 - smoothstep(-aa, aa, sd)) * step(uLampZ.x - 0.03, vObj.z) * step(vObj.z, uLampZ.y + 0.4); // and holes in the mesh behind it
-          if (drawnK > 0.0) {
-            float ay = max(fwidth(vObj.y), 1e-4), axw = max(fwidth(ax), 1e-4);
-            float f = abs(fract((vObj.y - lo.y) / 0.012) - 0.5) * 0.012;
-            float flute = 1.0 - smoothstep(0.0012 - ay, 0.0012 + ay, f);
-            float dx = ax - mix(lo.x, hi.x, 0.72);
-            float amber = smoothstep(-axw, axw, dx - 0.0025);
-            float divider = 1.0 - smoothstep(0.0025 - axw, 0.0025 + axw, abs(dx));
-            float bezel = 1.0 - smoothstep(-0.006 - aa, -0.006 + aa, sd);
-            vec3 lens = mix(vec3(0.7, 0.7, 0.68), vec3(0.24), flute * (1.0 - amber));
-            lens = mix(lens, vec3(0.86, 0.27, 0.015), amber);
-            lens = mix(vec3(0.015), lens, bezel * (1.0 - divider));
-            baseT = vec4(mix(baseT.rgb, lens, drawnK), baseT.a * (1.0 - drawnK));
-            maskK.g = max(maskK.g, drawnK);
-          }
-        }
-        paintK = smoothstep(0.2, 0.6, baseT.a);
-        vec3 paint = diffuseColor.rgb * baseT.rgb / 0.86;
-        // Stripes and livery, painted in body space like the procedural cars.
-        float dk = 0.0, ax = abs(vObj.x);
-        if (uMode == 1) dk = step(0.1, ax) * step(ax, 0.27) * step(uDims.y * 0.5, vObj.y);
-        if (uMode == 2 || uMode == 3) { float yy = vObj.y / uDims.y; dk = step(uDims.x * 0.8, ax) * step(0.36, yy) * step(yy, 0.42); }
-        if (uMode == 3) { float t = (vObj.z - uDims.z) / (uDims.w - uDims.z); float fr = fract(t * 2.0 + vObj.y * 0.9); dk = max(dk, step(0.2, fr) * step(fr, 0.38) * step(uDims.x * 0.78, ax) * step(vObj.y, uDims.y * 0.6)); }
-        paint = mix(paint, uSec * baseT.rgb / 0.86, dk);
-        float lum = dot(baseT.rgb, vec3(0.2126, 0.7152, 0.0722));
-        float sat = max(baseT.r, max(baseT.g, baseT.b)) - min(baseT.r, min(baseT.g, baseT.b));
-        // Chrome only where the importer is sure there is no paint: partly-paint texels are baked
-        // studio highlights on the paint, and as mirrors they would show the dark road as black blotches.
-        chromeK = (1.0 - smoothstep(0.03, 0.15, baseT.a)) * smoothstep(0.32, 0.55, lum) * (1.0 - smoothstep(0.06, 0.16, sat)) * (1.0 - maskK.g);
-        diffuseColor.rgb = mix(baseT.rgb, paint, paintK);
-        // Headlamps (the importer redraws them as a dark housing and a bright reflector): a clear,
-        // glossy lens over both, with the reflector as polished metal.
-        float tEnd = (vObj.z - uDims.z) / (uDims.w - uDims.z);
-        float frontEnd = 1.0 - smoothstep(0.14, 0.22, tEnd), rearEnd = smoothstep(0.78, 0.86, tEnd);
-        lampK = max(maskK.g * frontEnd, maskK.r * rearEnd) * (1.0 - paintK); // head and tail lamps alike
-        reflK = lampK * smoothstep(0.08, 0.35, lum);
-        // Back faces shade like front faces (DoubleSide flips their normal): generated meshes have
-        // patches wound inwards, and darkening them showed up as black blotches on the paint.`)
-      // A drawn lamp's lens is flat and faces forward: the generated surface under it is lumpy, and its
-      // mirror-like reflector showed the street in odd fragments.
-      .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\nnormal = normalize(mix(normal, vFrontN, drawnK));')
-      .replace('#include <roughnessmap_fragment>', `float roughnessFactor = mix(mix(mix(mix(0.5, 0.16, chromeK), roughness, paintK), 0.05, lampK), 0.2, drawnK);`)
-      .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = mix(mix(mix(0.08, 0.92, chromeK), metalness, paintK), 0.0, lampK) + reflK * mix(0.95, 0.45, drawnK); // a drawn reflector sits behind fluted glass')
-      .replace('#include <lights_physical_fragment>', `#include <lights_physical_fragment>
-        #ifdef USE_CLEARCOAT
-        material.clearcoat *= paintK;
-        #endif
-        #ifdef USE_IRIDESCENCE
-        material.iridescence *= paintK;
-        #endif`)
-      .replace('#include <emissivemap_fragment>', `
-        // Lamps only glow at their own end of the car: stray mask texels along the flanks (reflections of
-        // red or white things baked into the generated texture) would otherwise light up at night.
-        // Lit headlamps glow most from the reflector, which crosses the night bloom threshold, and the
-        // housing dimly, so a lamp with little reflector still reads as on. (At full strength the whole
-        // lens used to blow out into one flat white patch.)
-        // Amber and red lens sections glow softly in their own colour, not white.
-        float lensTint = smoothstep(0.3, 0.55, sat / max(max(baseT.r, max(baseT.g, baseT.b)), 0.02)) * smoothstep(0.02, 0.06, lum);
-        totalEmissiveRadiance += maskK.g * frontEnd * uLamps.x * mix((0.12 + 0.45 * smoothstep(0.08, 0.35, lum)) * vec3(1.0, 0.94, 0.84), baseT.rgb * 0.2, lensTint);
-        // Tail lamps glow from the lens (the importer redraws it bright red), the housing only dimly.
-        totalEmissiveRadiance += maskK.r * rearEnd * (uLamps.y + uLamps.w * 0.6) * (0.15 + 0.85 * smoothstep(0.01, 0.1, lum)) * vec3(1.0, 0.05, 0.025);
-        totalEmissiveRadiance += maskK.g * max(frontEnd, rearEnd) * uLamps.z * vec3(1.0, 0.45, 0.02) * 0.4;`);
-  };
-  m.customProgramCacheKey = () => `asset-body14-${mode}`;
-  // Keep the shader on copies (ghosted cars clone their materials).
-  const clone = m.clone.bind(m);
-  m.clone = () => { const n = clone(); n.onBeforeCompile = m.onBeforeCompile; n.customProgramCacheKey = m.customProgramCacheKey; return n; };
-  return m;
 }
 
 /**
@@ -189,24 +64,13 @@ export function buildAssetCarModel(asset: VehicleAsset, v: VehicleDef, c: Cosmet
   const owned: { dispose(): void }[] = [];
   const own = <T extends { dispose(): void }>(x: T) => { owned.push(x); return x; };
 
-  const uniforms: BodyUniforms = {
-    uMask: { value: asset.mask ?? NO_MASK },
-    uLamps: { value: new THREE.Vector4(0, 0.35, 0, 0) },
-    uSec: { value: new THREE.Color(c.secondary) },
-    uMode: { value: ({ none: 0, stripes: 1, 'side-stripe': 2, number: 0, livery: 3 } as Record<string, number>)[c.decal] ?? 0 },
-    uDims: { value: new THREE.Vector4(W / 2 * 0.92, H, M.dims.front, M.dims.rear) },
-    uLampBox: { value: M.lampBox ? new THREE.Vector4(M.lampBox[0], M.lampBox[1], M.lampBox[2], M.lampBox[3]) : new THREE.Vector4() },
-    uLampZ: { value: new THREE.Vector2(M.lampBox?.[4] ?? 0, M.lampBox?.[5] ?? 0) },
-  };
+  const decalMode = ({ none: 0, stripes: 1, 'side-stripe': 2, number: 0, livery: 3 } as Record<string, number>)[c.decal] ?? 0;
+  const uniforms: BodyUniforms = bodyUniforms(asset.mask ?? NO_MASK, decalMode, c.secondary, new THREE.Vector4(W / 2 * 0.92, H, M.dims.front, M.dims.rear),
+    M.lampBox ? new THREE.Vector4(M.lampBox[0], M.lampBox[1], M.lampBox[2], M.lampBox[3]) : new THREE.Vector4(), new THREE.Vector2(M.lampBox?.[4] ?? 0, M.lampBox?.[5] ?? 0));
   const sceneBody = asset.scene;
-  const paint = own(bodyMaterial(asset, c, uniforms, sceneBody ? 'solid' : 'texture'));
-  const paintLow = own(bodyMaterial(asset, c, uniforms, 'vertex'));
-  const glass = own(new THREE.MeshPhysicalMaterial({ color: tint.color, roughness: 0.03, metalness: 0, transparent: true, opacity: tint.opacity, side: THREE.DoubleSide, depthWrite: false, specularIntensity: 1, envMapIntensity: 1.3 }));
-  // A smooth windscreen mirrors the moon (a directional light) as one tiny, very bright point,
-  // which the night bloom spreads into a lamp-sized blob. Cap what the glass can add: reflections
-  // of the sky and city stay, the glint stays a glint.
-  glass.onBeforeCompile = (sh) => { sh.fragmentShader = sh.fragmentShader.replace('#include <dithering_fragment>', 'gl_FragColor.rgb = min(gl_FragColor.rgb, vec3(1.6));\n#include <dithering_fragment>'); };
-  glass.customProgramCacheKey = () => 'car-glass-cap';
+  const paint = own(bodyMaterial(asset.base ?? null, c.finish, c.primary, uniforms, sceneBody ? 'solid' : 'texture'));
+  const paintLow = own(bodyMaterial(null, c.finish, c.primary, uniforms, 'vertex'));
+  const glass = own(glassMaterial(tint.color, tint.opacity));
   // Lamp "materials" are switches: CarView and the garage set their emissiveIntensity, the body shader reads them.
   const lamp = (color: number, lens: number) => own(new THREE.MeshStandardMaterial({ color: sceneBody ? lens : color, emissive: color, emissiveIntensity: 0, roughness: 0.15, metalness: 0.2 }));
   const mats: CarMaterials = {
@@ -509,12 +373,10 @@ export function buildAssetCarModel(asset: VehicleAsset, v: VehicleDef, c: Cosmet
     if (!SIDEWALL.test(src.name) || !(src as THREE.MeshStandardMaterial).map) return src;
     let m = letterCopies.get(src);
     if (!m) {
-      const c2 = own((src as THREE.MeshStandardMaterial).clone());
-      c2.onBeforeCompile = (sh) => {
-        sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>
-          { float l = dot(diffuseColor.rgb, vec3(0.333)); diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.8), smoothstep(0.012, 0.0165, l)); }`);
-      };
-      c2.customProgramCacheKey = () => 'tyre-lettered';
+      const c2 = own(toNodeStandard(src as THREE.MeshStandardMaterial));
+      // The moulded lettering is a shade lighter than the rubber: lift that shade to white.
+      const lit = materialColor.rgb;
+      c2.colorNode = vec4(mix(lit, vec3(0.8), smoothstep(0.012, 0.0165, dot(lit, vec3(0.333)))), 1);
       letterCopies.set(src, (m = c2));
     }
     return m;
@@ -625,6 +487,31 @@ export function buildAssetCarModel(asset: VehicleAsset, v: VehicleDef, c: Cosmet
     if (side < 0) { spin.scale.x = -1; cal.scale.x = -1; }
     group.add(root);
     wheels.push({ root, steer, spin, baseY: -spec.cgHeight + hubLift, front: i < 2 });
+  }
+
+  // Shadows come from one low-detail stand-in, not the model: the detailed body is split by
+  // material into ~50 meshes, and with the wheels each car cast ~80 shadow draws per cascade (a
+  // quarter of a frame's draws for the player's car alone, all CPU time). The stand-in is the far
+  // body shell on the shadow-only layer, which the main view and reflections never draw.
+  // A hand-built car's stand-in is the paint and glass of its lowest level of detail (a car with
+  // no body meshes of its own keeps casting from its model).
+  const casters: THREE.Mesh[] = [];
+  const far = asset.lods[asset.lods.length - 1];
+  if (sceneBody) {
+    const tpl = sceneBody.lods[sceneBody.lods.length - 1];
+    for (const src of tpl.children as THREE.Mesh[]) {
+      const name = (src.material as THREE.Material).name;
+      if (name === 'paint' || name === 'glass') casters.push(new THREE.Mesh(src.geometry, paintLow));
+    }
+  } else if (far) {
+    const m = new THREE.Mesh(far.body, paintLow);
+    m.matrixAutoUpdate = false;
+    m.matrix.copy(far.matrix);
+    casters.push(m);
+  }
+  if (casters.length) {
+    group.traverse((o) => { o.castShadow = false; o.userData.noShadow = true; });
+    for (const m of casters) { m.castShadow = true; m.layers.set(SHADOW_LAYER); body.add(m); }
   }
 
   const bodyLocal = (x: number, y: number, z: number) => new THREE.Vector3(x * body.scale.x, y + body.position.y, z + body.position.z);

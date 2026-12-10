@@ -1,7 +1,7 @@
 // Captures comparable gameplay screenshots from a running dev server (npm run dev) with a real
 // GPU-backed Chromium, for before/after visual review.
 //
-//   npx tsx scripts/shots.ts --label before [--preset high] [--url http://localhost:8080] [--only night,rain]
+//   npx tsx scripts/shots.ts --label before [--preset high] [--backend webgpu|webgl] [--url http://127.0.0.1:8080] [--only night,rain]
 //
 // Images land in docs/screenshots/<label>/ together with a metrics.json (fps, draw calls, triangles).
 
@@ -12,12 +12,14 @@ import { join } from 'node:path';
 const arg = (k: string, d: string) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ? process.argv[i + 1] : d; };
 const label = arg('label', 'current');
 const preset = arg('preset', 'high');
-const url = arg('url', 'http://localhost:8080');
+// 127.0.0.1, not localhost: another local service may hold the IPv6 side of the port.
+const url = arg('url', 'http://127.0.0.1:8080');
+const backend = arg('backend', 'webgpu');
 const only = arg('only', '').split(',').filter(Boolean);
 const out = join('docs', 'screenshots', label);
 mkdirSync(out, { recursive: true });
 
-interface Shot { variants?: Record<string, string>[]; name: string; settings?: Record<string, unknown>; vehicle?: string; drive?: number; cam?: { yaw: number; pitch: number; dist: number; fov: number } | null; cosmetics?: Record<string, string>; steer?: 'left' | 'right' }
+interface Shot { variants?: Record<string, string>[]; name: string; /** Page script run just before the screenshot (arranges pedestrians). */ stage?: string; settings?: Record<string, unknown>; vehicle?: string; drive?: number; cam?: { yaw: number; pitch: number; dist: number; fov: number } | null; cosmetics?: Record<string, string>; steer?: 'left' | 'right' }
 
 const SHOTS: Shot[] = [
   { name: 'day-chase', settings: { mode: 'circuit', routeId: 'downtown', timeOfDay: 'day' }, drive: 5 },
@@ -39,6 +41,40 @@ const SHOTS: Shot[] = [
   { name: 'sports-car', vehicle: 'strada-veloce', settings: { mode: 'circuit', routeId: 'harbor', timeOfDay: 'sunset' }, cam: { yaw: 2.3, pitch: 0.14, dist: 6.4, fov: 38 } },
   { name: 'suv', vehicle: 'taiga-ranger', settings: { mode: 'sprint', routeId: 'coast', timeOfDay: 'day' }, cam: { yaw: 0.8, pitch: 0.16, dist: 7, fov: 38 } },
 ];
+
+// Pedestrian scenes. The crowd is client-side and cosmetic, so a page script can arrange people
+// in front of the camera: `lineup` stands N of the cast side by side, facing the camera, on the
+// road beside the player's car; `collide` sends an invisible test car through one of them.
+const lineup = (n: number, clip: string, side: number, extra = '') => `
+  const car = [...G.cars.values()][0].vis, f = car.p.clone().set(0, 0, -1).applyQuaternion(car.q), rx = -f.z, rz = f.x;
+  const A = G.peds.sim.agents;
+  for (let i = 0; i < A.length; i++) {
+    const a = A[i];
+    if (i >= ${n}) { a.x += 1e4; continue; }
+    const t = (i - (${n} - 1) / 2) * 1.05, o = ${side} * (3.6 + (i % 2) * 0.5);
+    a.x = car.p.x + f.x * t + rx * o; a.z = car.p.z + f.z * t + rz * o;
+    Object.assign(a, { state: 'idle', timer: 1e9, speed: 0, link: null, partner: null, heading: Math.atan2(${side} * rx, ${side} * rz), clip: '${clip}', fade: 0, character: i % 10, time: i * 0.37 });
+    ${extra}
+  }
+  await new Promise(r => setTimeout(r, 1200));`;
+const collide = `
+  const car = [...G.cars.values()][0].vis, f = car.p.clone().set(0, 0, -1).applyQuaternion(car.q), rx = -f.z, rz = f.x;
+  const A = G.peds.sim.agents;
+  [[6, 0.2], [8, 2.4], [5, -3.4]].forEach(([t, o], i) => Object.assign(A[i], { x: car.p.x + f.x * t + rx * o, z: car.p.z + f.z * t + rz * o, state: 'idle', timer: 1e9, speed: 0, link: null, partner: null, heading: Math.atan2(rx, rz), clip: 'idle', fade: 0 }));
+  const t0 = performance.now(), orig = G.traffic.crowdCars.bind(G.traffic);
+  G.traffic.crowdCars = (out) => { orig(out); const d = -6 + 22 * (performance.now() - t0) / 1000; if (d < 30) out.push({ x: car.p.x + f.x * d + rx * 0.4, z: car.p.z + f.z * d + rz * 0.4, vx: f.x * 22, vz: f.z * 22, yaw: Math.atan2(f.x, f.z) }); return out; };
+  await new Promise(r => setTimeout(r, 1150));`;
+SHOTS.push(
+  { name: 'peds-closeup', settings: { mode: 'circuit', routeId: 'downtown', timeOfDay: 'day' }, cam: { yaw: 1.57, pitch: 0.04, dist: 11, fov: 16 }, stage: lineup(4, 'idle', 1) },
+  { name: 'peds-cast', settings: { mode: 'circuit', routeId: 'downtown', timeOfDay: 'day' }, cam: { yaw: 1.57, pitch: 0.04, dist: 13, fov: 46 }, stage: lineup(10, 'idle', 1) },
+  { name: 'peds-talk-phone', settings: { mode: 'circuit', routeId: 'downtown', timeOfDay: 'sunset' }, cam: { yaw: 1.57, pitch: 0.04, dist: 11, fov: 22 }, stage: lineup(5, 'talk', 1, "a.clip = ['talk', 'phone', 'wait', 'shake', 'talk'][i];") },
+  { name: 'peds-walking', settings: { mode: 'circuit', routeId: 'downtown', timeOfDay: 'day' }, cam: { yaw: 1.57, pitch: 0.05, dist: 12, fov: 34 }, stage: lineup(5, 'walk', 1, "a.clip = ['walk', 'walkFormal', 'walkCarry', 'walk', 'jog'][i]; a.heading += Math.PI / 2;") },
+  { name: 'peds-street', settings: { mode: 'circuit', routeId: 'downtown', timeOfDay: 'day' }, cam: { yaw: 0.35, pitch: 0.12, dist: 12, fov: 55 }, stage: 'await new Promise(r => setTimeout(r, 12000));' },
+  { name: 'peds-knockdown', settings: { mode: 'circuit', routeId: 'downtown', timeOfDay: 'day' }, cam: { yaw: Math.PI - 0.5, pitch: 0.2, dist: 17, fov: 45 }, stage: collide },
+  { name: 'peds-night', settings: { mode: 'circuit', routeId: 'downtown', timeOfDay: 'night' }, cam: { yaw: 1.57, pitch: 0.04, dist: 11, fov: 22 }, stage: lineup(4, 'idle', 1) },
+  // Pedestrian density "Very high" (Settings → Graphics), 150 people, as a player can set it.
+  { name: 'dense-city', settings: { mode: 'circuit', routeId: 'downtown', timeOfDay: 'day' }, cam: { yaw: 0.2, pitch: 0.42, dist: 26, fov: 55 }, stage: 'const was = G.renderer.preset.pedestrians; G.renderer.preset.pedestrians = 150; G.peds.sim.clear(); await new Promise(r => setTimeout(r, 12000)); setTimeout(() => { G.renderer.preset.pedestrians = was; }, 3000);' },
+);
 
 // --cars id,id adds a close-up of each listed car (same street, same camera) for side-by-side checks.
 for (const id of (process.argv.includes('--cars') ? process.argv[process.argv.indexOf('--cars') + 1] : '').split(',').filter(Boolean)) {
@@ -63,9 +99,9 @@ for (const id of (process.argv.includes('--cars') ? process.argv[process.argv.in
 async function js<T>(page: Page, fn: string): Promise<T> { return page.evaluate(`(async () => { ${fn} })()`) as Promise<T>; }
 
 async function main() {
-  const browser = await chromium.launch({ headless: true, args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-webgl', '--autoplay-policy=no-user-gesture-required'] });
+  const browser = await chromium.launch({ headless: true, args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-webgl', '--enable-unsafe-webgpu', '--autoplay-policy=no-user-gesture-required'] });
   const ctx = await browser.newContext({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
-  await ctx.addInitScript(`try { const k='revline:settings:v1'; const s=JSON.parse(localStorage.getItem(k)||'{}'); s.graphics='${preset}'; s.dynamicResolution=false; s.volumes={master:0,engine:0,environment:0,music:0,sfx:0}; localStorage.setItem(k, JSON.stringify(s)); } catch {}`);
+  await ctx.addInitScript(`try { const k='revline:settings:v1'; const s=JSON.parse(localStorage.getItem(k)||'{}'); s.graphics='${preset}'; s.graphicsChosen=true; s.backend='${backend}'; s.dynamicResolution=false; s.volumes={master:0,engine:0,environment:0,music:0,sfx:0}; localStorage.setItem(k, JSON.stringify(s)); } catch {}`);
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.error('[page error]', e.message));
   page.on('console', (m) => { if (m.text().startsWith('district:')) console.log(m.text()); if (m.type() === 'error') console.error('[console]', m.text().slice(0, 900)); });
@@ -102,10 +138,14 @@ async function main() {
       const a = await S.act({ kind: 'settings', settings: ${JSON.stringify({ laps: 2, weather: 'clear', ...s.settings })} });
       const b = await S.act({ kind: 'start' });
       G.debugCam = ${JSON.stringify(s.cam ?? null)};
+      // A fresh crowd for every shot: the staged pedestrian shots leave people standing in the road.
+      G.peds.sim.clear();
       ${s.steer ? `dispatchEvent(new KeyboardEvent('keydown', { code: '${s.steer === 'left' ? 'KeyA' : 'KeyD'}' }));` : ''}
       await new Promise(r => setTimeout(r, 7600));
       ${s.drive ? `dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW' })); await new Promise(r => setTimeout(r, ${s.drive * 1000}));` : `await new Promise(r => setTimeout(r, 1200));`}
-      return JSON.stringify({ a: a.ok || a.error, b: b.ok || b.error, fps: G.metrics.fps, frameMs: G.metrics.frameMs, calls: G.metrics.calls, tris: G.metrics.triangles });
+      ${s.stage ?? ''}
+      const P = G.metrics.perf;
+      return JSON.stringify({ a: a.ok || a.error, b: b.ok || b.error, fps: G.metrics.fps, frameMs: G.metrics.frameMs, gpuMs: P.gpuMs, p95: P.p95, calls: G.metrics.calls, tris: G.metrics.triangles, peds: P.peds.visible, backend: P.backend });
     `);
     await page.screenshot({ path: join(out, `${idx}-${s.name}.png`) });
     for (const [k, v] of (s.variants ?? []).entries()) {
